@@ -1,0 +1,80 @@
+/**
+ * Конфигурация бота из переменных окружения (файл .env подхватывается
+ * через `node --env-file-if-exists=.env`, см. скрипты в package.json).
+ */
+
+function str(name: string, fallback?: string): string {
+  const value = process.env[name];
+  if (value !== undefined && value !== "") return value;
+  if (fallback !== undefined) return fallback;
+  throw new Error(`Не задана обязательная переменная окружения ${name}`);
+}
+
+function int(name: string, fallback: number, min: number, max: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return fallback;
+  const value = Number.parseInt(raw, 10);
+  if (Number.isNaN(value) || value < min || value > max) {
+    throw new Error(`${name}: ожидалось целое число от ${min} до ${max}, получено «${raw}»`);
+  }
+  return value;
+}
+
+function bool(name: string, fallback: boolean): boolean {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return fallback;
+  return raw === "1" || raw.toLowerCase() === "true" || raw.toLowerCase() === "yes";
+}
+
+export interface Config {
+  /** Адрес сервера, можно с портом: ts.example.com или ts.example.com:9987 */
+  readonly host: string;
+  /** Пароль виртуального сервера, если есть */
+  readonly serverPassword: string | undefined;
+  /** Имя канала, в который бот входит при подключении */
+  readonly channel: string;
+  /** Пароль канала, если есть */
+  readonly channelPassword: string | undefined;
+  /** Привилегий-ключ, потратится при первом заходе (выдаёт права боту) */
+  readonly privilegeKey: string | undefined;
+  /** Ник бота */
+  readonly nickname: string;
+  /** Префикс команд в чате */
+  readonly prefix: string;
+  /** Громкость по умолчанию, % */
+  readonly defaultVolume: number;
+  /** Максимальная громкость, % */
+  readonly volumeMax: number;
+  /** Сколько результатов показывает !search */
+  readonly searchResults: number;
+  /** Максимум треков в очереди */
+  readonly queueMax: number;
+  /** Максимум треков в одном плейлисте */
+  readonly playlistMax: number;
+  /** Каталог для данных (identity бота) */
+  readonly dataDir: string;
+  /** Показывать текущий трек в нике бота */
+  readonly showStatus: boolean;
+  /** Ставить паузу, когда в канале никого, кроме бота */
+  readonly autoPause: boolean;
+}
+
+export function loadConfig(): Config {
+  return {
+    host: str("TS_HOST"),
+    serverPassword: process.env.TS_SERVER_PASSWORD || undefined,
+    channel: str("TS_CHANNEL", "Музыка"),
+    channelPassword: process.env.TS_CHANNEL_PASSWORD || undefined,
+    privilegeKey: process.env.TS_PRIVILEGE_KEY || undefined,
+    nickname: str("TS_NICKNAME", "ts6dj"),
+    prefix: str("COMMAND_PREFIX", "!"),
+    defaultVolume: int("DEFAULT_VOLUME", 80, 0, 150),
+    volumeMax: int("VOLUME_MAX", 150, 50, 300),
+    searchResults: int("SEARCH_RESULTS", 5, 1, 10),
+    queueMax: int("QUEUE_MAX", 200, 1, 1000),
+    playlistMax: int("PLAYLIST_MAX", 100, 1, 500),
+    dataDir: str("DATA_DIR", "./data"),
+    showStatus: bool("SHOW_STATUS", true),
+    autoPause: bool("AUTO_PAUSE", true),
+  };
+}

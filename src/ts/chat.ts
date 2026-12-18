@@ -1,0 +1,329 @@
+import { sendChannelMessage, sendPrivateMessage } from "@honeybbq/teamspeak";
+import type { Client } from "@honeybbq/teamspeak/client";
+import type { TextMessageEvent } from "@honeybbq/teamspeak";
+import type { Config } from "../config.js";
+import type { MusicController } from "../controller.js";
+import { SearchSessions } from "../queue/search.js";
+import {
+  isPlaylistUrl,
+  isYouTubeUrl,
+  resolvePlaylist,
+  resolveStream,
+  searchTracks,
+  type TrackInfo,
+  type YtdlpError,
+} from "../audio/ytdlp.js";
+import { formatDuration } from "../audio/encoder.js";
+import { ru } from "../i18n/ru.js";
+
+export interface ChatRouterDeps {
+  readonly client: Client;
+  readonly config: Config;
+  readonly controller: MusicController;
+  readonly searches: SearchSessions;
+}
+
+/** Ответ отправляется туда же, откуда пришла команда: в личку или в канал. */
+async function reply(deps: ChatRouterDeps, event: TextMessageEvent, text: string): Promise<void> {
+  try {
+    if (event.targetMode === 1) {
+      await sendPrivateMessage(deps.client, event.invokerID, text);
+    } else {
+      await sendChannelMessage(deps.client, text);
+    }
+  } catch (error) {
+    console.error("[chat] Не удалось отправить ответ:", (error as Error).message);
+  }
+}
+
+/** Разбор команды: префикс, имя, аргумент. Чистая функция — покрыта тестами. */
+export function parseCommand(prefix: string, raw: string): { command: string; argument: string } | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith(prefix)) return null;
+  const rest = trimmed.slice(prefix.length).trim();
+  if (rest.length === 0) return null;
+  const spaceIndex = rest.indexOf(" ");
+  if (spaceIndex === -1) return { command: rest.toLowerCase(), argument: "" };
+  return { command: rest.slice(0, spaceIndex).toLowerCase(), argument: rest.slice(spaceIndex + 1).trim() };
+}
+
+/** Человекочитаемое описание ошибки yt-dlp. */
+function describeError(error: unknown): string {
+  const e = error as YtdlpError;
+  if (e instanceof Error && typeof (e as YtdlpError).kind === "string") {
+    switch (e.kind) {
+      case "unavailable":
+        return ru.errors.unavailable();
+      case "auth":
+        return ru.errors.authRequired();
+      case "age":
+        return ru.errors.ageRestricted();
+      case "live":
+        return ru.errors.liveStream();
+      case "network":
+        return ru.errors.network();
+      default:
+        return ru.errors.unknown();
+    }
+  }
+  console.error("[chat] Ошибка:", error);
+  return ru.errors.unknown();
+}
+
+/** Ставит трек в очередь/запускает; при ошибке отвечает причиной. */
+async function enqueue(deps: ChatRouterDeps, event: TextMessageEvent, track: TrackInfo, nick: string): Promise<void> {
+  try {
+    await deps.controller.add(track, nick);
+  } catch (error) {
+    await reply(deps, event, describeError(error));
+  }
+}
+
+/** Обрабатывает команду !play: номер поиска / ссылка / плейлист / текстовый запрос. */
+async function handlePlay(deps: ChatRouterDeps, event: TextMessageEvent, argument: string): Promise<void> {
+  const { config, controller, searches } = deps;
+  const nick = event.invokerName;
+  const uid = String(event.invokerUID);
+
+  // 1. Выбор из результатов поиска: «!play 3».
+  if (/^\d+$/.test(argument)) {
+    const position = Number.parseInt(argument, 10);
+    const picked = searches.pick(uid, position);
+    if (picked !== null) {
+      await reply(deps, event, ru.searchPick(picked.title));
+      await enqueue(deps, event, picked, nick);
+      return;
+    }
+    await reply(deps, event, searches.hasActive(uid) ? ru.errors.noTrackAtPosition(position, 0) : ru.searchExpired());
+    return;
+  }
+
+  // 2. Пустой аргумент.
+  if (argument.length === 0) {
+    await reply(deps, event, ru.errors.emptyQuery(config.prefix, "play"));
+    return;
+  }
+
+  // 3. Ссылка YouTube.
+  if (isYouTubeUrl(argument)) {
+    if (isPlaylistUrl(argument)) {
+      await reply(deps, event, "🔎 Разбираю плейлист...");
+      try {
+        const tracks = await resolvePlaylist(argument, config.playlistMax);
+        if (tracks.length === 0) {
+          await reply(deps, event, ru.errors.noResults());
+          return;
+        }
+        const added: TrackInfo[] = [];
+        for (const track of tracks) {
+          const result = await controller.add(track, nick, uid);
+          if (result.started || result.position !== null) added.push(track);
+        }
+        await reply(deps, event, ru.playlistAdded(added.length, tracks.length - added.length));
+      } catch (error) {
+        await reply(deps, event, describeError(error));
+      }
+      return;
+    }
+    // Одиночное видео: резолвим заранее, чтобы дать осмысленную ошибку сразу.
+    try {
+      const stream = await resolveStream(argument);
+      await controller.add(
+        { id: "", title: stream.title, durationSec: stream.durationSec, webpageUrl: argument },
+        nick,
+        uid,
+        stream,
+      );
+    } catch (error) {
+      await reply(deps, event, describeError(error));
+    }
+    return;
+  }
+
+  // 4. Текстовый запрос: берём первый результат.
+  try {
+    const results = await searchTracks(argument, config.searchResults);
+    const first = results[0];
+    if (first === undefined) {
+      await reply(deps, event, ru.searchNothing(argument));
+      return;
+    }
+    await reply(deps, event, ru.searchPick(first.title));
+    await enqueue(deps, event, first, nick);
+  } catch (error) {
+    await reply(deps, event, describeError(error));
+  }
+}
+
+/** Обрабатывает команду чата. Все пользователи равноправны (MVP). */
+export function handleChatMessage(deps: ChatRouterDeps, event: TextMessageEvent): void {
+  const { config, controller, searches } = deps;
+  const prefix = config.prefix;
+  const parsed = parseCommand(prefix, event.message);
+  if (parsed === null) return;
+  const { command, argument } = parsed;
+  const uid = String(event.invokerUID);
+  const nick = event.invokerName;
+
+  void (async () => {
+    switch (command) {
+      case "help":
+      case "start": {
+        await reply(deps, event, ru.help(prefix));
+        return;
+      }
+
+      case "play":
+      case "p": {
+        await handlePlay(deps, event, argument);
+        return;
+      }
+
+      case "search":
+      case "s": {
+        if (argument.length === 0) {
+          await reply(deps, event, ru.errors.emptyQuery(prefix, "search"));
+          return;
+        }
+        try {
+          const results = await searchTracks(argument, config.searchResults);
+          if (results.length === 0) {
+            await reply(deps, event, ru.searchNothing(argument));
+            return;
+          }
+          searches.save(uid, results);
+          await reply(
+            deps,
+            event,
+            ru.searchResults(
+              argument,
+              results.map((t, i) => ({
+                index: i + 1,
+                title: t.title,
+                duration: formatDuration(t.durationSec),
+              })),
+            ),
+          );
+        } catch (error) {
+          await reply(deps, event, describeError(error));
+        }
+        return;
+      }
+
+      case "pause":
+      case "pa": {
+        if (controller.pause()) await reply(deps, event, ru.paused());
+        else await reply(deps, event, ru.errors.nothingPlaying());
+        return;
+      }
+
+      case "resume":
+      case "unpause": {
+        if (controller.resume()) await reply(deps, event, ru.resumed());
+        else await reply(deps, event, ru.errors.nothingPlaying());
+        return;
+      }
+
+      case "skip":
+      case "next": {
+        const wasPlaying = controller.nowPlayingInfo !== null || controller.queueSnapshot().length > 0;
+        if (!wasPlaying) {
+          await reply(deps, event, ru.errors.nothingPlaying());
+          return;
+        }
+        const result = controller.skip();
+        const info = controller.nowPlayingInfo;
+        await reply(deps, event, result.hasNext && info !== null ? ru.skipped(info.track.title) : ru.stopped());
+        return;
+      }
+
+      case "queue":
+      case "q": {
+        const current = controller.nowPlayingInfo;
+        const items = controller.queueSnapshot();
+        await reply(
+          deps,
+          event,
+          ru.queue(
+            current === null
+              ? null
+              : {
+                  title: current.track.title,
+                  elapsed: current.positionLabel.split(" / ")[0] ?? "?:??",
+                  total: current.positionLabel.split(" / ")[1] ?? "?:??",
+                  requestedBy: current.requestedBy,
+                },
+            items.map((q, i) => ({
+              index: i + 1,
+              title: q.track.title,
+              duration: formatDuration(q.track.durationSec),
+              requestedBy: q.requestedBy,
+            })),
+          ),
+        );
+        return;
+      }
+
+      case "remove":
+      case "rm": {
+        const position = Number.parseInt(argument, 10);
+        if (Number.isNaN(position)) {
+          await reply(deps, event, `Укажите номер трека: ${prefix}remove 2`);
+          return;
+        }
+        const removed = controller.removeAt(position);
+        if (removed === null) {
+          const size = controller.queueSnapshot().length;
+          await reply(deps, event, ru.errors.noTrackAtPosition(position, size));
+          return;
+        }
+        await reply(deps, event, ru.removed(removed.track.title, position));
+        return;
+      }
+
+      case "clear": {
+        const count = controller.clearQueue();
+        await reply(deps, event, ru.cleared(count));
+        return;
+      }
+
+      case "np": {
+        const info = controller.nowPlayingInfo;
+        if (info === null) {
+          await reply(deps, event, ru.errors.nothingPlaying());
+          return;
+        }
+        await reply(deps, event, ru.nowPlaying(`${info.track.title} [${info.positionLabel}]`, info.requestedBy));
+        return;
+      }
+
+      case "volume":
+      case "vol":
+      case "v": {
+        const value = Number.parseInt(argument, 10);
+        if (Number.isNaN(value)) {
+          await reply(deps, event, ru.errors.usageVolume(prefix, config.volumeMax));
+          return;
+        }
+        if (value < 0 || value > config.volumeMax) {
+          await reply(deps, event, ru.errors.volumeOutOfRange(config.volumeMax));
+          return;
+        }
+        controller.setVolume(value);
+        await reply(deps, event, ru.volume(value));
+        return;
+      }
+
+      case "stop": {
+        controller.stopAll();
+        await reply(deps, event, ru.stopped());
+        return;
+      }
+
+      default:
+        await reply(deps, event, ru.unknownCommand(prefix));
+    }
+  })().catch((error) => {
+    console.error("[chat] Ошибка обработки команды:", error);
+  });
+}
