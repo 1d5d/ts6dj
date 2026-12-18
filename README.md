@@ -97,13 +97,31 @@ WantedBy=multi-user.target
 
 ## Если YouTube отвечает «Sign in to confirm you're not a bot»
 
-YouTube часто блокирует анонимное скачивание с серверных IP. Решение — cookies браузера:
+YouTube часто блокирует анонимное скачивание с серверных IP. Нужно два компонента:
+
+**1. Cookies браузера:**
 
 1. В браузере, где вы залогинены в YouTube, экспортируйте cookies расширением
    «Get cookies.txt LOCALLY» (формат Netscape) для домена youtube.com.
 2. Положите файл как `cookies.txt` рядом с `docker-compose.yml`.
-3. Раскомментируйте в `docker-compose.yml` строки про `cookies.txt`
-   и `YT_DLP_COOKIES=/app/cookies.txt`, затем `docker compose up -d`.
+3. В `docker-compose.yml` объём уже примонтирован (без `:ro` — yt-dlp обновляет
+   cookies при каждом запросе), переменная `YT_DLP_COOKIES=/app/cookies.txt` задана.
+4. Перезапустите: `docker compose up -d --build`.
+
+**2. JavaScript-рантайм для «n challenge»** (свежий yt-dlp):
+
+yt-dlp решает защиту YouTube JS-скриптом; по умолчанию включён только deno.
+Бот передаёт `--js-runtimes node` (node есть в образе), а пакет решателя
+`yt-dlp-ejs` ставится в Dockerfile. Если ставите зависимости вручную:
+`pip install "yt-dlp[default]" yt-dlp-ejs`.
+
+Проверка из контейнера:
+
+```bash
+docker compose exec ts6dj yt-dlp --js-runtimes node \
+  --cookies /app/cookies.txt --no-playlist -f bestaudio \
+  --print "%(title)s" "https://www.youtube.com/watch?v=A2VpR8HahKc"
+```
 
 ## Структура и разработка
 

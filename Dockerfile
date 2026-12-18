@@ -15,7 +15,7 @@ WORKDIR /app
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg python3 python3-pip ca-certificates tini \
     && rm -rf /var/lib/apt/lists/* \
-    && pip install --break-system-packages --no-cache-dir yt-dlp
+    && pip install --break-system-packages --no-cache-dir yt-dlp "yt-dlp[default]" yt-dlp-ejs
 
 # Непривилегированный пользователь
 RUN useradd --create-home --shell /usr/sbin/nologin bot

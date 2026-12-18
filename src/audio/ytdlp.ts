@@ -58,7 +58,17 @@ export function classifyYtdlpError(stderr: string): YtdlpErrorKind {
   return "unknown";
 }
 
-const BASE_ARGS = ["--no-warnings", "--no-progress", "--no-color", "--flat-playlist", "--dump-single-json"];
+const BASE_ARGS = [
+  "--no-warnings",
+  "--no-progress",
+  "--no-color",
+  "--flat-playlist",
+  // Новый yt-dlp по умолчанию включает только deno как JS-рантайм; включаем node —
+  // он гарантированно есть в Docker-образе, без него не решается «n challenge» YouTube.
+  "--js-runtimes",
+  "node",
+  "--dump-single-json",
+];
 
 /** Путь к cookies.txt (обходит блок «Sign in to confirm» на серверных IP). */
 const COOKIES_FILE = process.env.YT_DLP_COOKIES || "";

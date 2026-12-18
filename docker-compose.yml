@@ -8,11 +8,11 @@ services:
     volumes:
       # Здесь живёт identity бота (не теряйте её — иначе бот станет «новым» клиентом)
       - ts6dj-data:/app/data
-      # Раскомментируйте, если YouTube требует cookies (см. README):
-      # - ./cookies.txt:/app/cookies.txt:ro
+      # yt-dlp обновляет файл cookies после запросов — монтировать БЕЗ :ro
+      - ./cookies.txt:/app/cookies.txt
     environment:
       - DATA_DIR=/app/data
-      # - YT_DLP_COOKIES=/app/cookies.txt
+      - YT_DLP_COOKIES=/app/cookies.txt
 
 volumes:
   ts6dj-data:
