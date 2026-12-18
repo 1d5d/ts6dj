@@ -1,7 +1,9 @@
 import { Player } from "./audio/player.js";
 import { formatDuration } from "./audio/encoder.js";
 import type { ResolvedStream, TrackInfo } from "./audio/ytdlp.js";
-import { resolveStream } from "./audio/ytdlp.js";
+import { downloadTrack } from "./audio/ytdlp.js";
+import { unlink } from "node:fs/promises";
+import { join } from "node:path";
 import { Queue } from "./queue/queue.js";
 import type { QueuedTrack } from "./queue/queue.js";
 
@@ -29,23 +31,34 @@ export class MusicController {
   private readonly queue: Queue;
   private readonly player: Player;
   /** ResolvedStream следующего трека, если успели подготовить. */
-  private prepared: { readonly queued: QueuedTrack; readonly stream: ResolvedStream } | null = null;
+  private prepared: { readonly queued: QueuedTrack; readonly file: string } | null = null;
   private loading = false;
   /** Источник запроса (ник) для currently playing. */
   private currentRequestedBy: string | null = null;
+  /** Файл текущего трека (удаляется после воспроизведения). */
+  private currentFile: string | null = null;
+  /** Защита от параллельной загрузки одного трека. */
+  private readonly inFlight = new Map<string, Promise<string>>();
 
   constructor(
     private readonly events: ControllerEvents,
     private readonly sendFrame: (frame: Uint8Array) => void,
     queueMax: number,
     initialVolume: number,
+    private readonly cacheDir: string,
   ) {
     this.queue = new Queue(queueMax);
     this.player = new Player(
       {
         sendFrame: (frame) => this.sendFrame(frame),
-        onFinished: () => void this.playNext(),
+        onFinished: () => {
+          void this.deleteFile(this.currentFile);
+          this.currentFile = null;
+          void this.playNext();
+        },
         onFailed: (_stream, reason) => {
+          void this.deleteFile(this.currentFile);
+          this.currentFile = null;
           this.events.onTrackFailed(reason);
           void this.playNext();
         },
@@ -83,19 +96,14 @@ export class MusicController {
 
   /**
    * Добавляет трек: если ничего не играет — запускает сразу, иначе в очередь.
-   * Аргумент stream передаётся, когда трек уже резолвнут (например, из поиска).
+   * Скачивание происходит при старте воспроизведения (или заранее — предзагрузкой).
    */
-  async add(
-    track: TrackInfo,
-    requestedBy: string,
-    requestedByUID?: string,
-    stream?: ResolvedStream,
-  ): Promise<AddResult> {
+  async add(track: TrackInfo, requestedBy: string, requestedByUID?: string): Promise<AddResult> {
     if (this.player.currentState === "idle" && !this.loading) {
       this.loading = true;
       this.currentRequestedBy = requestedBy;
       try {
-        await this.startTrack(track, requestedBy, stream);
+        await this.startTrack(track, requestedBy);
       } finally {
         this.loading = false;
       }
@@ -132,6 +140,8 @@ export class MusicController {
   stopAll(): number {
     const cleared = this.queue.clear();
     this.player.stop();
+    void this.deleteFile(this.currentFile);
+    this.currentFile = null;
     this.prepared = null;
     this.currentRequestedBy = null;
     return cleared;
@@ -156,46 +166,65 @@ export class MusicController {
     else if (!empty && this.player.currentState === "paused") this.player.resume();
   }
 
-  /** Готовит следующий трек заранее (резолв URL). */
+  /** Готовит следующий трек заранее (полное скачивание — переход без паузы). */
   private preloadNext(): void {
     if (this.prepared !== null) return;
     const next = this.queue.snapshot()[0];
     if (next === undefined) return;
-    void resolveStream(next.track.webpageUrl)
-      .then((stream) => {
+    void this.download(next.track)
+      .then((file) => {
         if (this.prepared === null && this.queue.snapshot()[0]?.track.id === next.track.id) {
-          this.prepared = { queued: next, stream };
+          this.prepared = { queued: next, file };
         }
       })
       .catch(() => {
-        // Резолв сломается снова при реальном запуске — там и сообщим пользователю.
+        // Ошибка обнаружится при реальном запуске — там и сообщим пользователю.
       });
   }
 
-  private async startTrack(track: TrackInfo, requestedBy: string, stream?: ResolvedStream): Promise<void> {
-    const resolved = stream ?? (await resolveStream(track.webpageUrl));
+  private async startTrack(track: TrackInfo, requestedBy: string, file?: string): Promise<void> {
+    const filePath = file ?? (await this.download(track));
+    this.currentFile = filePath;
     this.currentRequestedBy = requestedBy;
     await this.player.play({
-      url: resolved.url,
-      title: resolved.title ?? track.title,
-      durationSec: resolved.durationSec ?? track.durationSec,
+      url: filePath,
+      title: track.title,
+      durationSec: track.durationSec,
       isLive: false,
     });
-    this.events.onNowPlaying({ ...track, title: resolved.title ?? track.title }, requestedBy);
+    this.events.onNowPlaying(track, requestedBy);
+  }
+
+  /** Скачивает трек в кэш; параллельные вызовы для одного трека дедуплицируются. */
+  private download(track: TrackInfo): Promise<string> {
+    const existing = this.inFlight.get(track.id);
+    if (existing !== undefined) return existing;
+    const promise = downloadTrack(track, this.cacheDir).finally(() => {
+      this.inFlight.delete(track.id);
+    });
+    this.inFlight.set(track.id, promise);
+    return promise;
+  }
+
+  private async deleteFile(filePath: string | null): Promise<void> {
+    if (filePath === null) return;
+    await unlink(filePath).catch(() => undefined);
   }
 
   private async startQueued(queued: QueuedTrack): Promise<void> {
     this.player.stop();
+    void this.deleteFile(this.currentFile);
+    this.currentFile = null;
     this.currentRequestedBy = queued.requestedBy;
     this.loading = true;
     try {
       const prepared =
         this.prepared !== null && this.prepared.queued.track.id === queued.track.id ? this.prepared : null;
       this.prepared = null;
-      await this.startTrack(queued.track, queued.requestedBy, prepared?.stream);
+      await this.startTrack(queued.track, queued.requestedBy, prepared?.file);
       this.preloadNext();
     } catch {
-      // Ошибка резолва следующего трека: сообщаем и пробуем дальнейший.
+      // Ошибка загрузки следующего трека: сообщаем и пробуем дальнейший.
       this.events.onTrackFailed(queued.track.title);
       this.loading = false;
       const next = this.queue.takeNext();

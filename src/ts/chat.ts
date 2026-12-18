@@ -5,6 +5,7 @@ import type { Config } from "../config.js";
 import type { MusicController } from "../controller.js";
 import { SearchSessions } from "../queue/search.js";
 import {
+  extractVideoId,
   isPlaylistUrl,
   isYouTubeUrl,
   resolvePlaylist,
@@ -125,14 +126,18 @@ async function handlePlay(deps: ChatRouterDeps, event: TextMessageEvent, argumen
       }
       return;
     }
-    // Одиночное видео: резолвим заранее, чтобы дать осмысленную ошибку сразу.
+    // Одиночное видео: берём метаданные (название/длительность), файл скачается при старте.
     try {
       const stream = await resolveStream(argument);
       await controller.add(
-        { id: "", title: stream.title, durationSec: stream.durationSec, webpageUrl: argument },
+        {
+          id: stream.id ?? extractVideoId(argument) ?? stream.title,
+          title: stream.title,
+          durationSec: stream.durationSec,
+          webpageUrl: argument,
+        },
         nick,
         uid,
-        stream,
       );
     } catch (error) {
       await reply(deps, event, describeError(error));

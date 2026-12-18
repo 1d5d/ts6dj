@@ -1,3 +1,5 @@
+import { mkdir, readdir } from "node:fs/promises";
+import { join } from "node:path";
 import { spawn } from "node:child_process";
 
 /** Трек, найденный через yt-dlp (ещё без прямой ссылки на поток). */
@@ -13,6 +15,7 @@ export interface TrackInfo {
 
 /** Прямая ссылка на аудиопоток, готовая для ffmpeg. */
 export interface ResolvedStream {
+  readonly id?: string | undefined;
   readonly url: string;
   readonly title: string;
   readonly durationSec: number | null;
@@ -62,19 +65,23 @@ const BASE_ARGS = [
   "--no-warnings",
   "--no-progress",
   "--no-color",
-  "--flat-playlist",
-  // Новый yt-dlp по умолчанию включает только deno как JS-рантайм; включаем node —
-  // он гарантированно есть в Docker-образе, без него не решается «n challenge» YouTube.
-  "--js-runtimes",
-  "node",
-  "--dump-single-json",
 ];
+
+// Новый yt-dlp по умолчанию включает только deno как JS-рантайм; включаем node —
+// он гарантированно есть в Docker-образе, без него не решается «n challenge» YouTube.
+const RUNTIME_ARGS = ["--js-runtimes", "node"];
+
+const JSON_ARGS = [...BASE_ARGS, ...RUNTIME_ARGS, "--flat-playlist", "--dump-single-json"];
 
 /** Путь к cookies.txt (обходит блок «Sign in to confirm» на серверных IP). */
 const COOKIES_FILE = process.env.YT_DLP_COOKIES || "";
 
-function baseArgs(): string[] {
-  return COOKIES_FILE.length > 0 ? [...BASE_ARGS, "--cookies", COOKIES_FILE] : BASE_ARGS;
+function commonArgs(): string[] {
+  return COOKIES_FILE.length > 0 ? [...BASE_ARGS, ...RUNTIME_ARGS, "--cookies", COOKIES_FILE] : [...BASE_ARGS, ...RUNTIME_ARGS];
+}
+
+function jsonArgs(): string[] {
+  return COOKIES_FILE.length > 0 ? [...JSON_ARGS, "--cookies", COOKIES_FILE] : JSON_ARGS;
 }
 
 interface SpawnResult {
@@ -83,9 +90,9 @@ interface SpawnResult {
   readonly stderr: string;
 }
 
-function runYtdlp(args: readonly string[], timeoutMs: number, signal?: AbortSignal): Promise<SpawnResult> {
+function runYtdlp(args: readonly string[], timeoutMs: number, mode: "json" | "raw" = "json", signal?: AbortSignal): Promise<SpawnResult> {
   return new Promise((resolve, reject) => {
-    const child = spawn("yt-dlp", [...baseArgs(), ...args], {
+    const child = spawn("yt-dlp", [...(mode === "json" ? jsonArgs() : commonArgs()), ...args], {
       stdio: ["ignore", "pipe", "pipe"],
       signal,
     });
@@ -177,6 +184,7 @@ export function parseSingleVideo(json: Record<string, unknown>): ResolvedStream 
   const title = typeof json["title"] === "string" ? (json["title"] as string) : undefined;
   if (url === undefined || title === undefined) return null;
   return {
+    id: typeof json["id"] === "string" ? (json["id"] as string) : undefined,
     url,
     title,
     durationSec: typeof json["duration"] === "number" ? (json["duration"] as number) : null,
@@ -199,6 +207,44 @@ export async function resolveStream(webpageUrl: string, timeoutMs = 30_000): Pro
   if (parsed === null) throw new YtdlpError("unavailable", "yt-dlp не вернул ссылку на поток");
   if (parsed.isLive) throw new YtdlpError("live", "прямые трансляции не поддерживаются");
   return parsed;
+}
+
+/** Извлекает ID видео из ссылки YouTube (watch?v=, youtu.be/, shorts/). */
+export function extractVideoId(url: string): string | undefined {
+  try {
+    const parsed = new URL(url);
+    if (parsed.hostname.endsWith("youtu.be")) {
+      return parsed.pathname.split("/").filter(Boolean)[0];
+    }
+    const v = parsed.searchParams.get("v");
+    if (v !== null && v.length > 0) return v;
+    const match = /\/(shorts|embed|live)\/([^/?#]+)/.exec(parsed.pathname);
+    return match?.[2];
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Скачивает трек в кэш и возвращает путь к файлу.
+ *
+ * Прямые ссылки googlevideo привязаны к IP и часто отказывают ffmpeg'у (403),
+ * когда трафик к youtube.com и к CDN уходит через разные каналы (VPN/split-routing),
+ * а встроенный загрузчик yt-dlp работает надёжнее — поэтому играем с локального файла.
+ */
+export async function downloadTrack(
+  track: TrackInfo,
+  cacheDir: string,
+  timeoutMs = 180_000,
+): Promise<string> {
+  await mkdir(cacheDir, { recursive: true });
+  const pattern = join(cacheDir, `${track.id}.%(ext)s`);
+  const { code, stderr } = await runYtdlp(["--no-playlist", "-f", "bestaudio/best", "-o", pattern, track.webpageUrl], timeoutMs, "raw");
+  if (code !== 0) throw new YtdlpError(classifyYtdlpError(stderr), stderr.trim());
+  const files = await readdir(cacheDir);
+  const downloaded = files.find((name) => name.startsWith(`${track.id}.`) && !name.endsWith(".part"));
+  if (downloaded === undefined) throw new YtdlpError("unknown", "файл трека не найден после загрузки");
+  return join(cacheDir, downloaded);
 }
 
 /** Определяет, ссылка ли это на плейлист YouTube. */

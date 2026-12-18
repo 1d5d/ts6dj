@@ -53,6 +53,8 @@ export interface Config {
   readonly playlistMax: number;
   /** Каталог для данных (identity бота) */
   readonly dataDir: string;
+  /** Каталог кэша скачанных треков */
+  readonly cacheDir: string;
   /** Показывать текущий трек в нике бота */
   readonly showStatus: boolean;
   /** Ставить паузу, когда в канале никого, кроме бота */
@@ -74,6 +76,7 @@ export function loadConfig(): Config {
     queueMax: int("QUEUE_MAX", 200, 1, 1000),
     playlistMax: int("PLAYLIST_MAX", 100, 1, 500),
     dataDir: str("DATA_DIR", "./data"),
+    cacheDir: str("CACHE_DIR", `${str("DATA_DIR", "./data")}/cache`),
     showStatus: bool("SHOW_STATUS", true),
     autoPause: bool("AUTO_PAUSE", true),
   };

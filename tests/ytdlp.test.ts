@@ -1,12 +1,27 @@
 import { describe, expect, it } from "vitest";
 import {
   classifyYtdlpError,
+  extractVideoId,
   isPlaylistUrl,
   isYouTubeUrl,
   parseEntryList,
   parseSingleVideo,
 } from "../src/audio/ytdlp.js";
 import { formatDuration, scalePcmVolume } from "../src/audio/encoder.js";
+
+describe("extractVideoId", () => {
+  it("извлекает ID из типовых ссылок", () => {
+    expect(extractVideoId("https://www.youtube.com/watch?v=A2VpR8HahKc")).toBe("A2VpR8HahKc");
+    expect(extractVideoId("https://www.youtube.com/watch?v=A2VpR8HahKc&t=30s")).toBe("A2VpR8HahKc");
+    expect(extractVideoId("https://youtu.be/A2VpR8HahKc")).toBe("A2VpR8HahKc");
+    expect(extractVideoId("https://www.youtube.com/shorts/A2VpR8HahKc")).toBe("A2VpR8HahKc");
+  });
+
+  it("возвращает undefined для мусора", () => {
+    expect(extractVideoId("https://example.com/watch")).toBeUndefined();
+    expect(extractVideoId("не ссылка")).toBeUndefined();
+  });
+});
 
 describe("classifyYtdlpError", () => {
   it("опознаёт типовые ошибки YouTube", () => {
