@@ -71,10 +71,28 @@ function describeError(error: unknown): string {
   return ru.errors.unknown();
 }
 
-/** Ставит трек в очередь/запускает; при ошибке отвечает причиной. */
-async function enqueue(deps: ChatRouterDeps, event: TextMessageEvent, track: TrackInfo, nick: string): Promise<void> {
+/**
+ * Добавляет трек (метаданные известны, файл может быть уже скачан) и отправляет
+ * финальный ответ: «Сейчас играет» / «В очереди» / причина ошибки.
+ */
+async function addAndReport(
+  deps: ChatRouterDeps,
+  event: TextMessageEvent,
+  track: TrackInfo,
+  nick: string,
+  uid: string,
+  cachedPath?: string,
+): Promise<void> {
   try {
-    await deps.controller.add(track, nick);
+    const result = await deps.controller.add(track, nick, uid, cachedPath);
+    if (result.started) {
+      // add() разрешается, когда кадры уже пошли — «играет» честно.
+      await reply(deps, event, ru.nowPlaying(track.title, nick));
+    } else if (result.position !== null) {
+      await reply(deps, event, ru.addedToQueue(track.title, result.position, nick));
+    } else {
+      await reply(deps, event, ru.errors.queueFull());
+    }
   } catch (error) {
     await reply(deps, event, describeError(error));
   }
@@ -91,8 +109,8 @@ async function handlePlay(deps: ChatRouterDeps, event: TextMessageEvent, argumen
     const position = Number.parseInt(argument, 10);
     const picked = searches.pick(uid, position);
     if (picked !== null) {
-      await reply(deps, event, ru.searchPick(picked.title));
-      await enqueue(deps, event, picked, nick);
+      await reply(deps, event, ru.fetchingTitle(picked.title));
+      await addAndReport(deps, event, picked, nick, uid);
       return;
     }
     await reply(deps, event, searches.hasActive(uid) ? ru.errors.noTrackAtPosition(position, 0) : ru.searchExpired());
@@ -127,20 +145,16 @@ async function handlePlay(deps: ChatRouterDeps, event: TextMessageEvent, argumen
       return;
     }
     // Одиночное видео: скачиваем одним вызовом yt-dlp (файл + метаданные),
-    // ~9 с вместо ~19 с (resolveStream + downloadTrack).
+    // ~7 с. Сначала мгновенный ответ «качаю», финальный — по результату add.
     try {
+      await reply(deps, event, ru.fetching());
       const withMeta = await downloadTrackWithMeta(argument, config.cacheDir);
-      await controller.add(
-        {
-          id: withMeta.id,
-          title: withMeta.title,
-          durationSec: withMeta.durationSec,
-          webpageUrl: argument,
-        },
-        nick,
-        uid,
-        withMeta.path,
-      );
+      await addAndReport(deps, event, {
+        id: withMeta.id,
+        title: withMeta.title,
+        durationSec: withMeta.durationSec,
+        webpageUrl: argument,
+      }, nick, uid, withMeta.path);
     } catch (error) {
       await reply(deps, event, describeError(error));
     }
@@ -149,19 +163,14 @@ async function handlePlay(deps: ChatRouterDeps, event: TextMessageEvent, argumen
 
   // 4. Текстовый запрос: ytsearch1 качает первый результат тем же вызовом.
   try {
+    await reply(deps, event, ru.searchFetching(argument));
     const withMeta = await downloadTrackWithMeta(`ytsearch1:${argument}`, config.cacheDir);
-    await reply(deps, event, ru.searchPick(withMeta.title));
-    await controller.add(
-      {
-        id: withMeta.id,
-        title: withMeta.title,
-        durationSec: withMeta.durationSec,
-        webpageUrl: `https://www.youtube.com/watch?v=${withMeta.id}`,
-      },
-      nick,
-      uid,
-      withMeta.path,
-    );
+    await addAndReport(deps, event, {
+      id: withMeta.id,
+      title: withMeta.title,
+      durationSec: withMeta.durationSec,
+      webpageUrl: `https://www.youtube.com/watch?v=${withMeta.id}`,
+    }, nick, uid, withMeta.path);
   } catch (error) {
     await reply(deps, event, describeError(error));
   }
@@ -198,6 +207,7 @@ export function handleChatMessage(deps: ChatRouterDeps, event: TextMessageEvent)
           return;
         }
         try {
+          await reply(deps, event, ru.searching(argument));
           const results = await searchTracks(argument, config.searchResults);
           if (results.length === 0) {
             await reply(deps, event, ru.searchNothing(argument));

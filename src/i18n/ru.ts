@@ -65,6 +65,12 @@ export const ru = {
     return lines.join("\n");
   },
   searchPick: (title: string) => `🎵 Ставлю: ${title}`,
+
+  /** Промежуточные ответы: команда принята, трек готовится (скачивание до ~10 с). */
+  fetching: () => "⏳ Качаю трек, это займёт несколько секунд...",
+  fetchingTitle: (title: string) => `⏳ Качаю: ${title}...`,
+  searchFetching: (query: string) => `🔎 Ищу и качаю: «${query}»...`,
+  searching: (query: string) => `🔎 Ищу: «${query}»...`,
   searchNothing: (query: string) => `Ничего не нашлось по запросу «${query}».`,
   searchExpired: () => "Результаты поиска устарели, найдите заново.",
 
