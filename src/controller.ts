@@ -21,6 +21,15 @@ export interface AddResult {
   readonly position: number | null;
 }
 
+export type SkipAction = "next" | "stopped" | "nothing";
+
+export interface SkipResult {
+  /** next — запустили следующий; stopped — очередь пуста, текущий остановлен; nothing — играть нечего. */
+  readonly action: SkipAction;
+  /** Название запущенного трека (для ответа в чат). */
+  readonly nextTitle: string | null;
+}
+
 /**
  * Оркестратор: очередь + проигрыватель + предзагрузка.
  *
@@ -39,6 +48,13 @@ export class MusicController {
   private currentFile: string | null = null;
   /** Защита от параллельной загрузки одного трека. */
   private readonly inFlight = new Map<string, Promise<string>>();
+  /**
+   * Эпоха контроллера. Инкремент при каждом прерывании воспроизведения
+   * (skip, stop, естественный конец, ошибка). Асинхронные старты треков
+   * захватывают эпоху и отбрасываются, если она сменилась — так устаревший
+   * старт не убивает актуальный и не появляется «призрачный» трек.
+   */
+  private epoch = 0;
 
   constructor(
     private readonly events: ControllerEvents,
@@ -54,11 +70,13 @@ export class MusicController {
         onFinished: () => {
           void this.deleteFile(this.currentFile);
           this.currentFile = null;
+          this.epoch++; // естественный конец закрывает эпоху этого трека
           void this.playNext();
         },
         onFailed: (_stream, reason) => {
           void this.deleteFile(this.currentFile);
           this.currentFile = null;
+          this.epoch++;
           this.events.onTrackFailed(reason);
           void this.playNext();
         },
@@ -102,30 +120,49 @@ export class MusicController {
     if (this.player.currentState === "idle" && !this.loading) {
       this.loading = true;
       this.currentRequestedBy = requestedBy;
+      const epoch = this.epoch;
       try {
-        await this.startTrack(track, requestedBy);
+        await this.startTrack(track, requestedBy, epoch);
       } finally {
         this.loading = false;
       }
-      this.preloadNext();
+      if (epoch === this.epoch) this.preloadNext(epoch);
       return { started: true, position: null };
     }
     const position = this.queue.add({ track, requestedBy, requestedByUID });
     return { started: false, position };
   }
 
-  skip(): { hasNext: boolean } {
-    if (this.player.currentState === "idle" && !this.loading) return { hasNext: false };
+  skip(): SkipResult {
+    // Не играем ничего (и не готовится) — скипать нечего.
+    if (this.player.currentState === "idle" && !this.loading) {
+      return { action: "nothing", nextTitle: null };
+    }
+
     const next = this.queue.takeNext();
     if (next === null) {
       // Очередь пуста: просто останавливаем.
+      this.epoch++;
       this.player.stop();
+      void this.deleteFile(this.currentFile);
+      this.currentFile = null;
       this.currentRequestedBy = null;
       this.events.onQueueEmpty();
-      return { hasNext: false };
+      return { action: "stopped", nextTitle: null };
     }
-    void this.startQueued(next);
-    return { hasNext: true };
+
+    // Отменяем готовящийся старт (preload/add), он больше не актуален.
+    this.epoch++;
+    const epoch = this.epoch;
+    this.player.stop();
+    void this.deleteFile(this.currentFile);
+    this.currentFile = null;
+    this.prepared = null;
+    // Стартуем следующий трек параллельно: skip() не ждёт скачивание.
+    void this.startQueued(next, epoch).catch((error) => {
+      console.error("[controller] Ошибка старта после skip:", error);
+    });
+    return { action: "next", nextTitle: next.track.title };
   }
 
   pause(): boolean {
@@ -167,14 +204,17 @@ export class MusicController {
   }
 
   /** Готовит следующий трек заранее (полное скачивание — переход без паузы). */
-  private preloadNext(): void {
-    if (this.prepared !== null) return;
+  private preloadNext(epoch: number): void {
+    if (this.prepared !== null || epoch !== this.epoch) return;
     const next = this.queue.snapshot()[0];
     if (next === undefined) return;
     void this.download(next.track)
       .then((file) => {
-        if (this.prepared === null && this.queue.snapshot()[0]?.track.id === next.track.id) {
+        if (epoch === this.epoch && this.prepared === null && this.queue.snapshot()[0]?.track.id === next.track.id) {
           this.prepared = { queued: next, file };
+        } else {
+          // Трек уже не следующий — файл не нужен.
+          void this.deleteFile(file);
         }
       })
       .catch(() => {
@@ -182,8 +222,13 @@ export class MusicController {
       });
   }
 
-  private async startTrack(track: TrackInfo, requestedBy: string, file?: string): Promise<void> {
+  private async startTrack(track: TrackInfo, requestedBy: string, epoch: number, file?: string): Promise<void> {
     const filePath = file ?? (await this.download(track));
+    // Пока качали, кто-то мог скипнуть/остановить — этот старт устарел.
+    if (epoch !== this.epoch) {
+      await this.deleteFile(filePath);
+      return;
+    }
     this.currentFile = filePath;
     this.currentRequestedBy = requestedBy;
     await this.player.play({
@@ -192,6 +237,12 @@ export class MusicController {
       durationSec: track.durationSec,
       isLive: false,
     });
+    if (epoch !== this.epoch) {
+      // Устарел даже после play(): глушим (play() прервал чужой конвейер).
+      this.player.stop();
+      await this.deleteFile(filePath);
+      return;
+    }
     this.events.onNowPlaying(track, requestedBy);
   }
 
@@ -211,25 +262,23 @@ export class MusicController {
     await unlink(filePath).catch(() => undefined);
   }
 
-  private async startQueued(queued: QueuedTrack): Promise<void> {
-    this.player.stop();
-    void this.deleteFile(this.currentFile);
-    this.currentFile = null;
-    this.currentRequestedBy = queued.requestedBy;
+  private async startQueued(queued: QueuedTrack, epoch: number = this.epoch): Promise<void> {
     this.loading = true;
     try {
       const prepared =
         this.prepared !== null && this.prepared.queued.track.id === queued.track.id ? this.prepared : null;
       this.prepared = null;
-      await this.startTrack(queued.track, queued.requestedBy, prepared?.file);
-      this.preloadNext();
+      await this.startTrack(queued.track, queued.requestedBy, epoch, prepared?.file);
+      if (epoch !== this.epoch) return;
+      this.preloadNext(epoch);
     } catch {
-      // Ошибка загрузки следующего трека: сообщаем и пробуем дальнейший.
+      if (epoch !== this.epoch) return; // старт отменён — не сообщаем об ошибке устаревшего трека
+      // Ошибка загрузки трека: сообщаем и пробуем дальнейший.
       this.events.onTrackFailed(queued.track.title);
       this.loading = false;
       const next = this.queue.takeNext();
       if (next !== null) {
-        await this.startQueued(next);
+        await this.startQueued(next, epoch);
       } else {
         this.currentRequestedBy = null;
         this.events.onQueueEmpty();
@@ -247,7 +296,9 @@ export class MusicController {
       this.events.onQueueEmpty();
       return;
     }
-    await this.startQueued(next);
+    const epoch = this.epoch;
+    await this.startQueued(next, epoch);
+    // Не ждём конца: onFinished сам вызовет playNext для следующего.
   }
 
   /** Строки для !queue. */

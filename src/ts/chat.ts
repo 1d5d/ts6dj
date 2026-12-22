@@ -231,14 +231,14 @@ export function handleChatMessage(deps: ChatRouterDeps, event: TextMessageEvent)
 
       case "skip":
       case "next": {
-        const wasPlaying = controller.nowPlayingInfo !== null || controller.queueSnapshot().length > 0;
-        if (!wasPlaying) {
-          await reply(deps, event, ru.errors.nothingPlaying());
-          return;
-        }
         const result = controller.skip();
-        const info = controller.nowPlayingInfo;
-        await reply(deps, event, result.hasNext && info !== null ? ru.skipped(info.track.title) : ru.stopped());
+        if (result.action === "nothing") {
+          await reply(deps, event, ru.errors.nothingPlaying());
+        } else if (result.action === "next" && result.nextTitle !== null) {
+          await reply(deps, event, ru.skipped(result.nextTitle));
+        } else {
+          await reply(deps, event, ru.stopped());
+        }
         return;
       }
 
