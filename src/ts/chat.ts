@@ -126,7 +126,8 @@ async function handlePlay(deps: ChatRouterDeps, event: TextMessageEvent, argumen
       }
       return;
     }
-    // Одиночное видео: берём метаданные (название/длительность), файл скачается при старте.
+    // Одиночное видео: только метаданные (8 с у yt-dlp и так дорогие);
+    // скачивание выполнит контроллер (с учётом LRU-кэша и предзагрузки).
     try {
       const stream = await resolveStream(argument);
       await controller.add(

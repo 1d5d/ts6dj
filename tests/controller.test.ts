@@ -4,6 +4,21 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const DOWNLOAD_DELAY_MS = 40;
 
 vi.mock("../src/audio/ytdlp.js", () => ({
+  TrackCache: class {
+    constructor(
+      private readonly dir: string,
+      private readonly maxBytes: number,
+    ) {
+      void maxBytes;
+    }
+    async get(id: string): Promise<string | null> {
+      return null;
+    }
+    async ensure(id: string, download: () => Promise<string>): Promise<string> {
+      return download();
+    }
+    async evict(): Promise<void> {}
+  },
   downloadTrack: (track: { id: string }) =>
     new Promise<string>((resolve) => setTimeout(() => resolve(`/cache/${track.id}.webm`), DOWNLOAD_DELAY_MS)),
 }));

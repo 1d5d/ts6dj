@@ -1,9 +1,8 @@
 import { Player } from "./audio/player.js";
 import { formatDuration } from "./audio/encoder.js";
-import type { ResolvedStream, TrackInfo } from "./audio/ytdlp.js";
-import { downloadTrack } from "./audio/ytdlp.js";
+import type { TrackInfo } from "./audio/ytdlp.js";
+import { TrackCache, downloadTrack } from "./audio/ytdlp.js";
 import { unlink } from "node:fs/promises";
-import { join } from "node:path";
 import { Queue } from "./queue/queue.js";
 import type { QueuedTrack } from "./queue/queue.js";
 
@@ -39,12 +38,10 @@ export interface SkipResult {
 export class MusicController {
   private readonly queue: Queue;
   private readonly player: Player;
-  /** ResolvedStream следующего трека, если успели подготовить. */
-  private prepared: { readonly queued: QueuedTrack; readonly file: string } | null = null;
   private loading = false;
   /** Источник запроса (ник) для currently playing. */
   private currentRequestedBy: string | null = null;
-  /** Файл текущего трека (удаляется после воспроизведения). */
+  /** Файл текущего трека (в кэше; удаляется вытеснением, не сразу). */
   private currentFile: string | null = null;
   /** Защита от параллельной загрузки одного трека. */
   private readonly inFlight = new Map<string, Promise<string>>();
@@ -55,15 +52,24 @@ export class MusicController {
    * старт не убивает актуальный и не появляется «призрачный» трек.
    */
   private epoch = 0;
+  /** LRU-кэш скачанных треков. */
+  private readonly cache: TrackCache;
+  /** Каталог кэша (для downloadTrack). */
+  private readonly cacheDir: string;
+  /** Сколько треков очереди качать заранее (кроме текущего). */
+  private static readonly PRELOAD_DEPTH = 2;
 
   constructor(
     private readonly events: ControllerEvents,
     private readonly sendFrame: (frame: Uint8Array) => void,
     queueMax: number,
     initialVolume: number,
-    private readonly cacheDir: string,
+    cacheDir: string,
+    cacheMaxBytes = 512 * 1024 * 1024,
   ) {
     this.queue = new Queue(queueMax);
+    this.cacheDir = cacheDir;
+    this.cache = new TrackCache(cacheDir, cacheMaxBytes);
     this.player = new Player(
       {
         sendFrame: (frame) => this.sendFrame(frame),
@@ -155,9 +161,7 @@ export class MusicController {
     this.epoch++;
     const epoch = this.epoch;
     this.player.stop();
-    void this.deleteFile(this.currentFile);
     this.currentFile = null;
-    this.prepared = null;
     // Стартуем следующий трек параллельно: skip() не ждёт скачивание.
     void this.startQueued(next, epoch).catch((error) => {
       console.error("[controller] Ошибка старта после skip:", error);
@@ -177,9 +181,7 @@ export class MusicController {
   stopAll(): number {
     const cleared = this.queue.clear();
     this.player.stop();
-    void this.deleteFile(this.currentFile);
     this.currentFile = null;
-    this.prepared = null;
     this.currentRequestedBy = null;
     return cleared;
   }
@@ -203,30 +205,27 @@ export class MusicController {
     else if (!empty && this.player.currentState === "paused") this.player.resume();
   }
 
-  /** Готовит следующий трек заранее (полное скачивание — переход без паузы). */
+  /**
+   * Качает вперёд до PRELOAD_DEPTH треков очереди (не считая подготовленного),
+   * чтобы переход был мгновенным. Файлы остаются в LRU-кэше.
+   */
   private preloadNext(epoch: number): void {
-    if (this.prepared !== null || epoch !== this.epoch) return;
-    const next = this.queue.snapshot()[0];
-    if (next === undefined) return;
-    void this.download(next.track)
-      .then((file) => {
-        if (epoch === this.epoch && this.prepared === null && this.queue.snapshot()[0]?.track.id === next.track.id) {
-          this.prepared = { queued: next, file };
-        } else {
-          // Трек уже не следующий — файл не нужен.
-          void this.deleteFile(file);
-        }
-      })
-      .catch(() => {
+    if (epoch !== this.epoch) return;
+    const candidates = this.queue
+      .snapshot()
+      .slice(0, MusicController.PRELOAD_DEPTH);
+    for (const queued of candidates) {
+      void this.download(queued.track).catch(() => {
         // Ошибка обнаружится при реальном запуске — там и сообщим пользователю.
       });
+    }
   }
 
   private async startTrack(track: TrackInfo, requestedBy: string, epoch: number, file?: string): Promise<void> {
+    // file приходит из предзагрузки (кэш); иначе — берём из кэша или качаем.
     const filePath = file ?? (await this.download(track));
     // Пока качали, кто-то мог скипнуть/остановить — этот старт устарел.
     if (epoch !== this.epoch) {
-      await this.deleteFile(filePath);
       return;
     }
     this.currentFile = filePath;
@@ -240,19 +239,24 @@ export class MusicController {
     if (epoch !== this.epoch) {
       // Устарел даже после play(): глушим (play() прервал чужой конвейер).
       this.player.stop();
-      await this.deleteFile(filePath);
       return;
     }
     this.events.onNowPlaying(track, requestedBy);
   }
 
-  /** Скачивает трек в кэш; параллельные вызовы для одного трека дедуплицируются. */
+  /**
+   * Скачивает трек в LRU-кэш (или берёт готовый); параллельные вызовы
+   * для одного трека дедуплицируются. Файлы не удаляются сразу после
+   * воспроизведения — повторный трек стартует мгновенно.
+   */
   private download(track: TrackInfo): Promise<string> {
     const existing = this.inFlight.get(track.id);
     if (existing !== undefined) return existing;
-    const promise = downloadTrack(track, this.cacheDir).finally(() => {
-      this.inFlight.delete(track.id);
-    });
+    const promise = this.cache
+      .ensure(track.id, () => downloadTrack(track, this.cacheDir))
+      .finally(() => {
+        this.inFlight.delete(track.id);
+      });
     this.inFlight.set(track.id, promise);
     return promise;
   }
@@ -265,10 +269,7 @@ export class MusicController {
   private async startQueued(queued: QueuedTrack, epoch: number = this.epoch): Promise<void> {
     this.loading = true;
     try {
-      const prepared =
-        this.prepared !== null && this.prepared.queued.track.id === queued.track.id ? this.prepared : null;
-      this.prepared = null;
-      await this.startTrack(queued.track, queued.requestedBy, epoch, prepared?.file);
+      await this.startTrack(queued.track, queued.requestedBy, epoch);
       if (epoch !== this.epoch) return;
       this.preloadNext(epoch);
     } catch {

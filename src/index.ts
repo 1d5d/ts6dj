@@ -12,12 +12,12 @@ async function main(): Promise<void> {
   let controller: MusicController | null = null;
   let client: Client | null = null;
 
-  // Очищаем кэш треков от прошлого запуска.
+  // Очищаем кэш треков от прошлого запуска (файлы с .part могли остаться).
   const { mkdirSync, readdirSync, rmSync } = await import("node:fs");
   try {
     mkdirSync(config.cacheDir, { recursive: true });
     for (const name of readdirSync(config.cacheDir)) {
-      rmSync(`${config.cacheDir}/${name}`, { force: true });
+      if (name.endsWith(".part")) rmSync(`${config.cacheDir}/${name}`, { force: true });
     }
   } catch (error) {
     console.warn("[cache] Не удалось очистить кэш:", (error as Error).message);
@@ -64,6 +64,7 @@ async function main(): Promise<void> {
         config.queueMax,
         config.defaultVolume,
         config.cacheDir,
+        config.cacheMaxBytes,
       );
     }
 

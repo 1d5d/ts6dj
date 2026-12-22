@@ -1,4 +1,4 @@
-import { mkdir, readdir } from "node:fs/promises";
+import { mkdir, readdir, rm, stat, utimes } from "node:fs/promises";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
 
@@ -222,6 +222,67 @@ export function extractVideoId(url: string): string | undefined {
     return match?.[2];
   } catch {
     return undefined;
+  }
+}
+
+/** Каталог кэша скачанных треков с вытеснением по суммарному размеру (LRU по mtime). */
+export class TrackCache {
+  constructor(
+    private readonly dir: string,
+    private readonly maxBytes: number,
+  ) {}
+
+  /** Путь к файлу трека по id, если он уже в кэше. */
+  async get(id: string): Promise<string | null> {
+    try {
+      const files = await readdir(this.dir);
+      const name = files.find((f) => f.startsWith(`${id}.`) && !f.endsWith(".part"));
+      if (name === undefined) return null;
+      const path = join(this.dir, name);
+      await utimes(path, new Date(), new Date()); // touch — обновить mtime для LRU
+      return path;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Гарантирует файл в кэше: возвращает путь сразу, если трек уже скачан,
+   * иначе вызывает downloader (скачивание) и затем вытесняет лишнее.
+   */
+  async ensure(id: string, download: () => Promise<string>): Promise<string> {
+    const existing = await this.get(id);
+    if (existing !== null) return existing;
+    const path = await download();
+    await this.evict(path);
+    return path;
+  }
+
+  /** Вытесняет самые старые файлы сверх лимита размера (кроме только что созданного). */
+  async evict(keepPath?: string): Promise<void> {
+    let entries: string[] = [];
+    try {
+      entries = (await readdir(this.dir)).filter((f) => !f.endsWith(".part"));
+    } catch {
+      return;
+    }
+    const stats = await Promise.all(
+      entries.map(async (name) => {
+        const path = join(this.dir, name);
+        const st = await stat(path).catch(() => null);
+        return st === null ? null : { path, size: st.size, mtimeMs: st.mtimeMs };
+      }),
+    );
+    const files = stats.filter((s): s is { path: string; size: number; mtimeMs: number } => s !== null);
+    let total = files.reduce((sum, f) => sum + f.size, 0);
+    if (total <= this.maxBytes) return;
+    const oldest = [...files].sort((a, b) => a.mtimeMs - b.mtimeMs);
+    for (const file of oldest) {
+      if (total <= this.maxBytes) break;
+      if (file.path === keepPath) continue;
+      await rm(file.path, { force: true }).catch(() => undefined);
+      total -= file.size;
+    }
   }
 }
 
