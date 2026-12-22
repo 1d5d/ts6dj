@@ -61,6 +61,12 @@ export interface Config {
   readonly showStatus: boolean;
   /** Ставить паузу, когда в канале никого, кроме бота */
   readonly autoPause: boolean;
+  /** Радио: играть рекомендации после конца очереди */
+  readonly radioEnabled: boolean;
+  /** Радио: сколько рекомендованных треков добавлять за раз */
+  readonly radioTracks: number;
+  /** Радио: размер истории недавних треков (против повторов) */
+  readonly radioHistory: number;
 }
 
 export function loadConfig(): Config {
@@ -82,5 +88,8 @@ export function loadConfig(): Config {
     cacheMaxBytes: int("CACHE_MAX_MB", 512, 16, 8192) * 1024 * 1024,
     showStatus: bool("SHOW_STATUS", true),
     autoPause: bool("AUTO_PAUSE", true),
+    radioEnabled: bool("RADIO_ENABLED", true),
+    radioTracks: int("RADIO_TRACKS", 3, 1, 10),
+    radioHistory: int("RADIO_HISTORY", 30, 5, 200),
   };
 }

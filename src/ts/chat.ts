@@ -319,6 +319,22 @@ export function handleChatMessage(deps: ChatRouterDeps, event: TextMessageEvent)
         return;
       }
 
+      case "radio": {
+        const arg = argument.trim().toLowerCase();
+        if (arg === "on" || arg === "вкл") {
+          await reply(deps, event, ru.radioOn());
+          controller.setRadioEnabled(true);
+          return;
+        }
+        if (arg === "off" || arg === "выкл") {
+          controller.setRadioEnabled(false);
+          await reply(deps, event, ru.radioOff());
+          return;
+        }
+        await reply(deps, event, ru.radioStatus(controller.isRadioEnabled));
+        return;
+      }
+
       case "volume":
       case "vol":
       case "v": {

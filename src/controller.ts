@@ -1,7 +1,7 @@
 import { Player } from "./audio/player.js";
 import { formatDuration } from "./audio/encoder.js";
 import type { TrackInfo } from "./audio/ytdlp.js";
-import { TrackCache, downloadTrack } from "./audio/ytdlp.js";
+import { TrackCache, downloadTrack, fetchRecommendations } from "./audio/ytdlp.js";
 import { unlink } from "node:fs/promises";
 import { Queue } from "./queue/queue.js";
 import type { QueuedTrack } from "./queue/queue.js";
@@ -13,6 +13,8 @@ export interface ControllerEvents {
   readonly onQueueEmpty: () => void;
   /** Трек не удалось проиграть — ошибка уже отформатирована наверху. */
   readonly onTrackFailed: (reason: string) => void;
+  /** Радио добавило треки в очередь по рекомендациям. */
+  readonly onRadioAdded: (tracks: readonly TrackInfo[]) => void;
 }
 
 export interface AddResult {
@@ -28,6 +30,9 @@ export interface SkipResult {
   /** Название запущенного трека (для ответа в чат). */
   readonly nextTitle: string | null;
 }
+
+/** Псевдоним запросившего для радио-треков. */
+const RADIO_REQUESTER = "радио";
 
 /**
  * Оркестратор: очередь + проигрыватель + предзагрузка.
@@ -58,6 +63,22 @@ export class MusicController {
   private readonly cacheDir: string;
   /** Сколько треков очереди качать заранее (кроме текущего). */
   private static readonly PRELOAD_DEPTH = 2;
+  /** Лимит истории недавних id. */
+  private readonly recentIdsLimit: number;
+  /** Радио включено (автопополнение очереди рекомендациями). */
+  private radioEnabled: boolean;
+  /** Сколько радио-треков добавлять за раз. */
+  private readonly radioTracks: number;
+  /** Недавно игравшие/добавленные id — чтобы радио не зацикливалось. */
+  private readonly recentIds: string[] = [];
+  /** Идёт запрос рекомендаций (не дублировать параллельные). */
+  private radioFetching = false;
+  /** Последний трек, по которому строились рекомендации. */
+  private radioAnchorId: string | null = null;
+  /** Рекомендации уже добавлены для текущего якоря (не дублировать). */
+  private radioAnchorDone = false;
+  /** Id последнего игравшего (или играющего) трека — якорь рекомендаций. */
+  private lastPlayedId: string | null = null;
 
   constructor(
     private readonly events: ControllerEvents,
@@ -66,10 +87,14 @@ export class MusicController {
     initialVolume: number,
     cacheDir: string,
     cacheMaxBytes = 512 * 1024 * 1024,
+    options: { radioEnabled?: boolean; radioTracks?: number; radioHistory?: number } = {},
   ) {
     this.queue = new Queue(queueMax);
     this.cacheDir = cacheDir;
     this.cache = new TrackCache(cacheDir, cacheMaxBytes);
+    this.radioEnabled = options.radioEnabled ?? true;
+    this.radioTracks = options.radioTracks ?? 3;
+    this.recentIdsLimit = options.radioHistory ?? 30;
     this.player = new Player(
       {
         sendFrame: (frame) => this.sendFrame(frame),
@@ -150,12 +175,13 @@ export class MusicController {
 
     const next = this.queue.takeNext();
     if (next === null) {
-      // Очередь пуста: просто останавливаем.
+      // Очередь пуста: просто останавливаем (радио не включаем — это ручное действие).
       this.epoch++;
       this.player.stop();
       void this.deleteFile(this.currentFile);
       this.currentFile = null;
       this.currentRequestedBy = null;
+      this.radioAnchorId = null;
       this.events.onQueueEmpty();
       return { action: "stopped", nextTitle: null };
     }
@@ -188,6 +214,7 @@ export class MusicController {
     this.player.stop();
     this.currentFile = null;
     this.currentRequestedBy = null;
+    this.radioAnchorId = null;
     return cleared;
   }
 
@@ -212,6 +239,107 @@ export class MusicController {
   setChannelEmpty(empty: boolean): void {
     if (empty && this.player.currentState === "playing") this.player.pause();
     else if (!empty && this.player.currentState === "paused") this.player.resume();
+  }
+
+  /** Радио включено? */
+  get isRadioEnabled(): boolean {
+    return this.radioEnabled;
+  }
+
+  /** Включает/выключает радио. Возвращает новое состояние. */
+  setRadioEnabled(enabled: boolean): boolean {
+    this.radioEnabled = enabled;
+    if (!enabled) this.radioAnchorDone = true; // не начинать новый fetch
+    return this.radioEnabled;
+  }
+
+  /**
+   * Радио: когда стартует трек и очередь почти пуста — заранее тянем
+   * рекомендации и добавляем в очередь. Их скачает обычная предзагрузка,
+   * поэтому переход в радио получается таким же быстрым, как скип.
+   * Вызывается после успешного старта трека.
+   */
+  private maybePrefetchRadio(epoch: number): void {
+    if (!this.radioEnabled || this.radioFetching) return;
+    // Очередь не пуста больше чем на 1 — рекомендации пока не нужны.
+    if (this.queue.snapshot().length > 1) return;
+    const anchor = this.lastPlayedId;
+    if (anchor === null || anchor === this.radioAnchorId) return;
+    this.radioAnchorId = anchor;
+    this.radioFetching = true;
+    void fetchRecommendations(anchor, this.radioTracks)
+      .then((tracks) => {
+        this.radioFetching = false;
+        if (epoch !== this.epoch || !this.radioEnabled) return;
+        const fresh = tracks.filter((t) => !this.recentIds.includes(t.id));
+        const added: TrackInfo[] = [];
+        for (const track of fresh) {
+          const position = this.queue.add({ track, requestedBy: RADIO_REQUESTER });
+          if (position === null) break; // очередь полна
+          this.rememberId(track.id);
+          added.push(track);
+        }
+        if (added.length > 0) {
+          this.preloadNext(this.epoch);
+          this.events.onRadioAdded(added);
+        }
+        this.radioAnchorDone = true;
+      })
+      .catch(() => {
+        this.radioFetching = false;
+        this.radioAnchorId = null; // позволить повторить на следующем треке
+      });
+  }
+
+  /**
+   * Радио fallback: очередь опустела, prefetch не успел/не сработал.
+   * Синхронно тянем рекомендации и запускаем первый; ~8–9 с тишины.
+   */
+  private async radioFallback(epoch: number): Promise<void> {
+    const anchor = this.lastPlayedId;
+    if (!this.radioEnabled || anchor === null) {
+      this.currentRequestedBy = null;
+      this.events.onQueueEmpty();
+      return;
+    }
+    try {
+      const tracks = (await fetchRecommendations(anchor, this.radioTracks)).filter(
+        (t) => !this.recentIds.includes(t.id),
+      );
+      if (epoch !== this.epoch) return;
+      if (tracks.length === 0) {
+        this.currentRequestedBy = null;
+        this.events.onQueueEmpty();
+        return;
+      }
+      const added: TrackInfo[] = [];
+      for (const track of tracks) {
+        const position = this.queue.add({ track, requestedBy: RADIO_REQUESTER });
+        if (position === null) break;
+        this.rememberId(track.id);
+        added.push(track);
+      }
+      if (added.length === 0) {
+        this.currentRequestedBy = null;
+        this.events.onQueueEmpty();
+        return;
+      }
+      this.events.onRadioAdded(added);
+      // Запускаем первый добавленный, остальное — обычный конвейер.
+      const next = this.queue.takeNext();
+      if (next !== null) await this.startQueued(next, this.epoch);
+      this.preloadNext(this.epoch);
+    } catch {
+      // Рекомендации не получились — честно сообщаем, что очередь пуста.
+      this.currentRequestedBy = null;
+      this.events.onQueueEmpty();
+    }
+  }
+
+  /** Запоминает id в историю недавних. */
+  private rememberId(id: string): void {
+    this.recentIds.push(id);
+    while (this.recentIds.length > this.recentIdsLimit) this.recentIds.shift();
   }
 
   /**
@@ -239,6 +367,7 @@ export class MusicController {
     }
     this.currentFile = filePath;
     this.currentRequestedBy = requestedBy;
+    this.lastPlayedId = track.id;
     await this.player.play({
       url: filePath,
       title: track.title,
@@ -251,6 +380,8 @@ export class MusicController {
       return;
     }
     this.events.onNowPlaying(track, requestedBy);
+    // Радио: стартовал трек при почти пустой очереди — заранее готовим рекомендации.
+    this.maybePrefetchRadio(epoch);
   }
 
   /**
@@ -302,8 +433,8 @@ export class MusicController {
   private async playNext(): Promise<void> {
     const next = this.queue.takeNext();
     if (next === null) {
-      this.currentRequestedBy = null;
-      this.events.onQueueEmpty();
+      // Очередь пуста: радио пробует спасти положение рекомендациями.
+      await this.radioFallback(this.epoch);
       return;
     }
     const epoch = this.epoch;

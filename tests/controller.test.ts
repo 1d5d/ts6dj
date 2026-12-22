@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 // Моки до импорта controller: воспроизводим гонку «skip во время загрузки» детерминированно.
 const DOWNLOAD_DELAY_MS = 40;
+const { RADIO_DELAY_MS } = vi.hoisted(() => ({ RADIO_DELAY_MS: 50 }));
 
 vi.mock("../src/audio/ytdlp.js", () => ({
   TrackCache: class {
@@ -21,10 +22,19 @@ vi.mock("../src/audio/ytdlp.js", () => ({
   },
   downloadTrack: (track: { id: string }) =>
     new Promise<string>((resolve) => setTimeout(() => resolve(`/cache/${track.id}.webm`), DOWNLOAD_DELAY_MS)),
+  // Рекомендации с задержкой RADIO_DELAY_MS — тесты управляют гонкой «prefetch vs off».
+  fetchRecommendations: (anchorId: string) =>
+    new Promise((resolve) =>
+      setTimeout(
+        () => resolve([track("r1"), track("r2"), track("r3")].filter((t) => t.id !== anchorId)),
+        RADIO_DELAY_MS,
+      ),
+    ),
 }));
 vi.mock("node:fs/promises", () => ({ unlink: vi.fn(async () => undefined) }));
 
 vi.mock("../src/audio/player.js", () => {
+  const players: FakePlayer[] = [];
   class FakePlayer {
     private state: string = "idle";
     private track: { url: string; title: string; durationSec: number | null; isLive: boolean } | null = null;
@@ -32,8 +42,12 @@ vi.mock("../src/audio/player.js", () => {
       private readonly deps: { onFinished: () => void; onFailed: (t: unknown, r: string) => void },
       volume: number,
     ) {
-      void deps;
       void volume;
+      players.push(this);
+    }
+    /** Эмуляция естественного конца трека из теста. */
+    simulateEnd(): void {
+      this.deps.onFinished();
     }
     get currentState(): string {
       return this.state;
@@ -69,7 +83,7 @@ vi.mock("../src/audio/player.js", () => {
       this.track = null;
     }
   }
-  return { Player: FakePlayer };
+  return { Player: FakePlayer, __players: players };
 });
 
 import { MusicController } from "../src/controller.js";
@@ -81,8 +95,13 @@ const track = (id: string) => ({
   webpageUrl: `https://youtu.be/${id}`,
 });
 
-function makeController() {
-  const events = { nowPlaying: [] as string[], queueEmpty: 0, failed: [] as string[] };
+function makeController(options: { radio?: boolean } = {}) {
+  const events = {
+    nowPlaying: [] as string[],
+    queueEmpty: 0,
+    failed: [] as string[],
+    radioAdded: [] as string[],
+  };
   const controller = new MusicController(
     {
       onNowPlaying: (t) => events.nowPlaying.push(t.title),
@@ -90,11 +109,14 @@ function makeController() {
         events.queueEmpty++;
       },
       onTrackFailed: (reason) => events.failed.push(reason),
+      onRadioAdded: (tracks) => events.radioAdded.push(...tracks.map((t) => t.id)),
     },
     () => {},
     50,
     80,
     "/cache",
+    512 * 1024 * 1024,
+    { radioEnabled: options.radio ?? false, radioTracks: 3 },
   );
   return { controller, events };
 }
@@ -190,5 +212,63 @@ describe("MusicController.skip", () => {
 
     expect(events.nowPlaying).toEqual(["Трек a", "Трек b", "Трек c"]);
     expect(events.failed).toEqual([]);
+  });
+});
+
+describe("MusicController.radio", () => {
+  it("радио fallback: очередь опустела — рекомендации добавлены и играют", async () => {
+    const { controller, events } = makeController({ radio: true });
+    await controller.add(track("a"), "юзер");
+    // Естественный конец трека «a».
+    const { __players } = (await import("../src/audio/player.js")) as unknown as {
+      __players: Array<{ simulateEnd: () => void }>;
+    };
+    __players.at(-1)?.simulateEnd();
+
+    await wait(DOWNLOAD_DELAY_MS + 150);
+    // Радио добавило рекомендации и первая уже играет.
+    expect(events.radioAdded.length).toBeGreaterThan(0);
+    expect(events.nowPlaying).toContain("Трек r1");
+    expect(controller.queueSnapshot().length).toBeGreaterThan(0);
+    expect(events.queueEmpty).toBe(0);
+  });
+
+  it("радио выключено: очередь опустела — просто тишина", async () => {
+    const { controller, events } = makeController({ radio: false });
+    await controller.add(track("a"), "юзер");
+    const { __players } = (await import("../src/audio/player.js")) as unknown as {
+      __players: Array<{ simulateEnd: () => void }>;
+    };
+    __players.at(-1)?.simulateEnd();
+
+    await wait(DOWNLOAD_DELAY_MS + 150);
+    expect(events.radioAdded).toEqual([]);
+    expect(events.queueEmpty).toBe(1);
+    expect(controller.queueSnapshot().length).toBe(0);
+  });
+
+  it("!radio off во время радио: после текущего трека бот замолкает", async () => {
+    const { controller, events } = makeController({ radio: true });
+    await controller.add(track("a"), "юзер");
+    // Prefetch стартовал вместе с треком; выключаем радио до его завершения.
+    controller.setRadioEnabled(false);
+    const { __players } = (await import("../src/audio/player.js")) as unknown as {
+      __players: Array<{ simulateEnd: () => void }>;
+    };
+    __players.at(-1)?.simulateEnd();
+
+    await wait(RADIO_DELAY_MS + DOWNLOAD_DELAY_MS + 150);
+    expect(events.radioAdded).toEqual([]);
+    expect(events.queueEmpty).toBe(1);
+  });
+
+  it("ручной skip с пустой очередью НЕ включает радио", async () => {
+    const { controller, events } = makeController({ radio: true });
+    await controller.add(track("a"), "юзер");
+    expect(controller.skip()).toEqual({ action: "stopped", nextTitle: null });
+
+    await wait(DOWNLOAD_DELAY_MS + 150);
+    expect(events.radioAdded).toEqual([]);
+    expect(events.queueEmpty).toBe(1);
   });
 });

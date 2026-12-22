@@ -12,6 +12,7 @@ export const ru = {
       `${prefix}remove <номер> — убрать трек из очереди`,
       `${prefix}clear — очистить очередь`,
       `${prefix}np — что играет сейчас`,
+      `${prefix}radio — радио: бот играет рекомендации после конца очереди (on/off)`,
       `${prefix}volume <0-150> — громкость`,
       `${prefix}stop — остановить и очистить очередь`,
     ].join("\n"),
@@ -73,6 +74,13 @@ export const ru = {
   searching: (query: string) => `🔎 Ищу: «${query}»...`,
   searchNothing: (query: string) => `Ничего не нашлось по запросу «${query}».`,
   searchExpired: () => "Результаты поиска устарели, найдите заново.",
+
+  /** Радио: автопополнение очереди рекомендациями YouTube. */
+  radioStatus: (enabled: boolean) => (enabled ? "📻 Радио включено: после конца очереди бот играет рекомендации." : "📻 Радио выключено."),
+  radioOn: () => "📻 Радио включено: после конца очереди бот будет играть рекомендации YouTube.",
+  radioOff: () => "📻 Радио выключено: очередь закончится — бот замолчит.",
+  radioAdded: (tracks: readonly string[]) =>
+    tracks.length === 1 ? `📻 Радио добавило трек: ${tracks[0]}` : `📻 Радио добавило ${tracks.length} трека по рекомендациям:\n${tracks.map((t, i) => `  ${i + 1}. ${t}`).join("\n")}`,
 
   unknownCommand: (prefix: string) => `Неизвестная команда. Список: ${prefix}help`,
 

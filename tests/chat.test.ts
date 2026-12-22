@@ -33,6 +33,8 @@ vi.mock("../src/audio/ytdlp.js", () => ({
     async evict(): Promise<void> {}
   },
   downloadTrack: (track: { id: string }) => Promise.resolve(`/cache/${track.id}.webm`),
+  // Радио-prefetch: контроллер вызывает при старте трека при почти пустой очереди.
+  fetchRecommendations: () => Promise.resolve([]),
 }));
 
 vi.mock("@honeybbq/teamspeak", () => ({
@@ -198,5 +200,25 @@ describe("chat: двухфазные ответы !play / !search", () => {
     await wait(100);
     expect(messages.length).toBeGreaterThanOrEqual(2);
     expect(messages[messages.length - 1]).toContain("Найденный трек");
+  });
+
+  it("!radio: статус по умолчанию, on/off переключают", async () => {
+    send("!radio");
+    await wait(20);
+    expect(messages[0]).toContain("Радио включено");
+
+    send("!radio off");
+    await wait(20);
+    expect(messages[1]).toContain("выключено");
+    send("!radio");
+    await wait(20);
+    expect(messages[2]).toContain("выключено");
+
+    send("!radio on");
+    await wait(20);
+    expect(messages[3]).toContain("включено");
+    send("!radio");
+    await wait(20);
+    expect(messages[4]).toContain("включено");
   });
 });

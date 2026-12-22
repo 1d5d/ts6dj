@@ -191,6 +191,22 @@ export async function searchTracks(query: string, limit: number, timeoutMs = 30_
   return parseEntryList(parseJson(stdout));
 }
 
+/**
+ * Рекомендации YouTube: микс («радио»), построенный по опорному треку.
+ * Микс-плейлист — `RD<videoId>`; первая позиция — сам опорный трек,
+ * дальше идут связанные. Извлечение быстрое (~1–2 с): только метаданные.
+ */
+export async function fetchRecommendations(anchorId: string, limit: number, timeoutMs = 30_000): Promise<TrackInfo[]> {
+  const { code, stdout, stderr } = await runYtdlp(
+    ["--playlist-items", `1:${limit + 1}`, `https://www.youtube.com/watch?v=${anchorId}&list=RD${anchorId}`],
+    timeoutMs,
+  );
+  if (code !== 0) throw new YtdlpError(classifyYtdlpError(stderr), stderr.trim());
+  // Якорь обычно первый в миксе — отбрасываем, чтобы не играть его снова подряд.
+  const tracks = parseEntryList(parseJson(stdout)).filter((t) => t.id !== anchorId);
+  return tracks.slice(0, limit);
+}
+
 /** Разбор плейлиста YouTube. Возвращает треки-заготовки (резолв при воспроизведении). */
 export async function resolvePlaylist(url: string, limit: number, timeoutMs = 60_000): Promise<TrackInfo[]> {
   const { code, stdout, stderr } = await runYtdlp([url], timeoutMs);

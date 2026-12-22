@@ -51,6 +51,15 @@ async function main(): Promise<void> {
           },
           onTrackFailed: (reason) => {
             console.warn(`[player] Трек не удался: ${reason}`);
+            void import("@honeybbq/teamspeak")
+              .then(({ sendChannelMessage }) => sendChannelMessage(c, ru.errors.trackFailed(undefined, reason)))
+              .catch(() => undefined);
+          },
+          onRadioAdded: (tracks) => {
+            console.log(`[radio] Добавил ${tracks.length} треков по рекомендациям`);
+            void import("@honeybbq/teamspeak")
+              .then(({ sendChannelMessage }) => sendChannelMessage(c, ru.radioAdded(tracks.map((t) => t.title))))
+              .catch((error: unknown) => console.warn("[radio] Сообщение не отправлено:", (error as Error).message));
           },
         },
         (frame) => {
@@ -65,6 +74,7 @@ async function main(): Promise<void> {
         config.defaultVolume,
         config.cacheDir,
         config.cacheMaxBytes,
+        { radioEnabled: config.radioEnabled, radioTracks: config.radioTracks, radioHistory: config.radioHistory },
       );
     }
 
