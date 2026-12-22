@@ -15,10 +15,15 @@ WORKDIR /app
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg python3 python3-pip ca-certificates tini \
     && rm -rf /var/lib/apt/lists/* \
-    && pip install --break-system-packages --no-cache-dir yt-dlp "yt-dlp[default]" yt-dlp-ejs
+    && pip install --break-system-packages --no-cache-dir yt-dlp "yt-dlp[default]" yt-dlp-ejs \
+    && pip install --break-system-packages --no-cache-dir bgutil-ytdlp-pot-provider
 
 # Непривилегированный пользователь
-RUN useradd --create-home --shell /usr/sbin/nologin bot
+RUN useradd --create-home --shell /usr/sbin/nologin bot \
+    # Каталог кэша yt-dlp (sigfuncs/плееры) должен существовать до монтирования
+    # volume, иначе docker создаст его под root и бот не сможет писать кэш.
+    && mkdir -p /home/bot/.cache/yt-dlp \
+    && chown -R bot:bot /home/bot/.cache
 
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist

@@ -5,12 +5,12 @@ import type { Config } from "../config.js";
 import type { MusicController } from "../controller.js";
 import { SearchSessions } from "../queue/search.js";
 import {
-  extractVideoId,
   isPlaylistUrl,
   isYouTubeUrl,
   resolvePlaylist,
   resolveStream,
   searchTracks,
+  downloadTrackWithMeta,
   type TrackInfo,
   type YtdlpError,
 } from "../audio/ytdlp.js";
@@ -126,19 +126,20 @@ async function handlePlay(deps: ChatRouterDeps, event: TextMessageEvent, argumen
       }
       return;
     }
-    // Одиночное видео: только метаданные (8 с у yt-dlp и так дорогие);
-    // скачивание выполнит контроллер (с учётом LRU-кэша и предзагрузки).
+    // Одиночное видео: скачиваем одним вызовом yt-dlp (файл + метаданные),
+    // ~9 с вместо ~19 с (resolveStream + downloadTrack).
     try {
-      const stream = await resolveStream(argument);
+      const withMeta = await downloadTrackWithMeta(argument, config.cacheDir);
       await controller.add(
         {
-          id: stream.id ?? extractVideoId(argument) ?? stream.title,
-          title: stream.title,
-          durationSec: stream.durationSec,
+          id: withMeta.id,
+          title: withMeta.title,
+          durationSec: withMeta.durationSec,
           webpageUrl: argument,
         },
         nick,
         uid,
+        withMeta.path,
       );
     } catch (error) {
       await reply(deps, event, describeError(error));
@@ -146,16 +147,21 @@ async function handlePlay(deps: ChatRouterDeps, event: TextMessageEvent, argumen
     return;
   }
 
-  // 4. Текстовый запрос: берём первый результат.
+  // 4. Текстовый запрос: ytsearch1 качает первый результат тем же вызовом.
   try {
-    const results = await searchTracks(argument, config.searchResults);
-    const first = results[0];
-    if (first === undefined) {
-      await reply(deps, event, ru.searchNothing(argument));
-      return;
-    }
-    await reply(deps, event, ru.searchPick(first.title));
-    await enqueue(deps, event, first, nick);
+    const withMeta = await downloadTrackWithMeta(`ytsearch1:${argument}`, config.cacheDir);
+    await reply(deps, event, ru.searchPick(withMeta.title));
+    await controller.add(
+      {
+        id: withMeta.id,
+        title: withMeta.title,
+        durationSec: withMeta.durationSec,
+        webpageUrl: `https://www.youtube.com/watch?v=${withMeta.id}`,
+      },
+      nick,
+      uid,
+      withMeta.path,
+    );
   } catch (error) {
     await reply(deps, event, describeError(error));
   }

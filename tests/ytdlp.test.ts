@@ -4,10 +4,40 @@ import {
   extractVideoId,
   isPlaylistUrl,
   isYouTubeUrl,
+  parseAfterMoveMeta,
   parseEntryList,
   parseSingleVideo,
 } from "../src/audio/ytdlp.js";
 import { formatDuration, scalePcmVolume } from "../src/audio/encoder.js";
+
+describe("parseAfterMoveMeta", () => {
+  it("разбирает строку id|title|duration", () => {
+    expect(parseAfterMoveMeta("A2VpR8HahKc|Daft Punk - One More Time|320.5")).toEqual({
+      id: "A2VpR8HahKc",
+      title: "Daft Punk - One More Time",
+      durationSec: 320.5,
+    });
+  });
+
+  it("разбирает NA-длительность и пустую", () => {
+    expect(parseAfterMoveMeta("abc|Title|NA")?.durationSec).toBeNull();
+    expect(parseAfterMoveMeta("abc|Title|")?.durationSec).toBeNull();
+  });
+
+  it("title с разделителями внутри не ломает разбор", () => {
+    expect(parseAfterMoveMeta("abc|Art | ist - T|tle|123")).toEqual({
+      id: "abc",
+      title: "Art | ist - T|tle",
+      durationSec: 123,
+    });
+  });
+
+  it("возвращает null для мусора", () => {
+    expect(parseAfterMoveMeta("")).toBeNull();
+    expect(parseAfterMoveMeta("no pipes here")).toBeNull();
+    expect(parseAfterMoveMeta("|title|10")).toBeNull();
+  });
+});
 
 describe("extractVideoId", () => {
   it("извлекает ID из типовых ссылок", () => {

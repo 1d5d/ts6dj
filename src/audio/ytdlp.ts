@@ -71,17 +71,34 @@ const BASE_ARGS = [
 // он гарантированно есть в Docker-образе, без него не решается «n challenge» YouTube.
 const RUNTIME_ARGS = ["--js-runtimes", "node"];
 
+// mweb: клиент, для которого работает PO-токен flow (bgutil). tv-клиент по
+// умолчанию ходит без PO и каждый раз запускает JS-решатель (~7.5 с на CPU сервера).
+const PLAYER_CLIENT_ARGS = ["--extractor-args", "youtube:player_client=mweb,tv"];
+
 const JSON_ARGS = [...BASE_ARGS, ...RUNTIME_ARGS, "--flat-playlist", "--dump-single-json"];
 
 /** Путь к cookies.txt (обходит блок «Sign in to confirm» на серверных IP). */
 const COOKIES_FILE = process.env.YT_DLP_COOKIES || "";
 
 function commonArgs(): string[] {
-  return COOKIES_FILE.length > 0 ? [...BASE_ARGS, ...RUNTIME_ARGS, "--cookies", COOKIES_FILE] : [...BASE_ARGS, ...RUNTIME_ARGS];
+  const args = [...BASE_ARGS, ...RUNTIME_ARGS, ...PLAYER_CLIENT_ARGS];
+  // PO-токены: сервер генератора (bgutil), если задан.
+  const potBaseUrl = process.env.YT_DLP_POT_BASE_URL;
+  if (potBaseUrl !== undefined && potBaseUrl.length > 0) {
+    args.push("--extractor-args", `youtubepot-bgutilhttp:base_url=${potBaseUrl}`);
+  }
+  if (COOKIES_FILE.length > 0) args.push("--cookies", COOKIES_FILE);
+  return args;
 }
 
 function jsonArgs(): string[] {
-  return COOKIES_FILE.length > 0 ? [...JSON_ARGS, "--cookies", COOKIES_FILE] : JSON_ARGS;
+  const args = [...JSON_ARGS, ...PLAYER_CLIENT_ARGS];
+  const potBaseUrl = process.env.YT_DLP_POT_BASE_URL;
+  if (potBaseUrl !== undefined && potBaseUrl.length > 0) {
+    args.push("--extractor-args", `youtubepot-bgutilhttp:base_url=${potBaseUrl}`);
+  }
+  if (COOKIES_FILE.length > 0) args.push("--cookies", COOKIES_FILE);
+  return args;
 }
 
 interface SpawnResult {
@@ -95,6 +112,9 @@ function runYtdlp(args: readonly string[], timeoutMs: number, mode: "json" | "ra
     const child = spawn("yt-dlp", [...(mode === "json" ? jsonArgs() : commonArgs()), ...args], {
       stdio: ["ignore", "pipe", "pipe"],
       signal,
+      // --no-warnings глушит предупреждения в stderr, но debug-поток плагинов
+      // yt-dlp пишет в stdout и не зависит от этого флага.
+      env: { ...process.env, YT_DLP_POT_BASE_URL: process.env.YT_DLP_POT_BASE_URL },
     });
     let stdout = "";
     let stderr = "";
@@ -306,6 +326,73 @@ export async function downloadTrack(
   const downloaded = files.find((name) => name.startsWith(`${track.id}.`) && !name.endsWith(".part"));
   if (downloaded === undefined) throw new YtdlpError("unknown", "файл трека не найден после загрузки");
   return join(cacheDir, downloaded);
+}
+
+/** Разбор вывода after_move-print «id|title|duration» (для тестов). */
+export function parseAfterMoveMeta(line: string): { id: string; title: string; durationSec: number | null } | null {
+  const trimmed = line.trim();
+  if (trimmed.length === 0) return null;
+  const first = trimmed.indexOf("|");
+  if (first <= 0) return null;
+  const last = trimmed.lastIndexOf("|");
+  if (last <= first) return null;
+  const id = trimmed.slice(0, first);
+  const title = trimmed.slice(first + 1, last);
+  const durationRaw = trimmed.slice(last + 1);
+  const duration = durationRaw === "NA" || durationRaw.length === 0 ? null : Number.parseFloat(durationRaw);
+  return {
+    id,
+    title: title.length > 0 ? title : id,
+    durationSec: duration !== null && Number.isFinite(duration) ? duration : null,
+  };
+}
+
+export interface TrackWithMeta {
+  readonly path: string;
+  readonly id: string;
+  readonly title: string;
+  readonly durationSec: number | null;
+}
+
+/**
+ * Скачивает трек одним вызовом yt-dlp и сразу возвращает метаданные
+ * (название/длительность): `--print after_move:...` печатает их после
+ * завершения загрузки. Экономит второй вызов yt-dlp (~8–9 с) по сравнению
+ * с resolveStream + downloadTrack.
+ *
+ * @param source ссылка на видео, либо «ytsearch1:запрос» (скачает первый результат).
+ */
+export async function downloadTrackWithMeta(
+  source: string,
+  cacheDir: string,
+  timeoutMs = 180_000,
+): Promise<TrackWithMeta> {
+  await mkdir(cacheDir, { recursive: true });
+  // Плейсхолдер %(id)s даёт имя ещё до распознавания видео; after_move-принт
+  // отдаёт реальные id/title/duration после загрузки.
+  const pattern = join(cacheDir, "%(id)s.%(ext)s");
+  const args = [
+    "--no-playlist",
+    "-f",
+    "bestaudio/best",
+    "-o",
+    pattern,
+    "--print",
+    "after_move:%(id)s|%(title)s|%(duration)s",
+    source,
+  ];
+  const { code, stdout, stderr } = await runYtdlp(args, timeoutMs, "raw");
+  if (code !== 0) throw new YtdlpError(classifyYtdlpError(stderr), stderr.trim());
+
+  // after_move-строка — последняя непустая строка stdout (json-принтов нет в raw-режиме).
+  const lines = stdout.split("\n").filter((l) => l.trim().length > 0);
+  const meta = parseAfterMoveMeta(lines[lines.length - 1] ?? "");
+  if (meta === null) throw new YtdlpError("unknown", "yt-dlp не вернул метаданные после загрузки");
+
+  const files = await readdir(cacheDir);
+  const downloaded = files.find((name) => name.startsWith(`${meta.id}.`) && !name.endsWith(".part"));
+  if (downloaded === undefined) throw new YtdlpError("unknown", "файл трека не найден после загрузки");
+  return { path: join(cacheDir, downloaded), ...meta };
 }
 
 /** Определяет, ссылка ли это на плейлист YouTube. */

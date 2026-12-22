@@ -123,34 +123,39 @@ export class AudioPipeline {
     let sawData = false;
 
     const reader = (async () => {
-      for await (const chunk of stdout) {
-        if (this.stopped) return;
-        buffer = Buffer.concat([buffer, chunk as Buffer]);
-        while (buffer.length >= FRAME_BYTES) {
-          const frame = buffer.subarray(0, FRAME_BYTES);
-          buffer = buffer.subarray(FRAME_BYTES);
+      try {
+        for await (const chunk of stdout) {
+          if (this.stopped) return;
+          buffer = Buffer.concat([buffer, chunk as Buffer]);
+          while (buffer.length >= FRAME_BYTES) {
+            const frame = buffer.subarray(0, FRAME_BYTES);
+            buffer = buffer.subarray(FRAME_BYTES);
 
-          if (!sawData) {
-            sawData = true;
-            this.firstFrameResolve?.();
-            this.firstFrameResolve = null;
-            this.firstFrameReject = null;
-          }
+            if (!sawData) {
+              sawData = true;
+              this.firstFrameResolve?.();
+              this.firstFrameResolve = null;
+              this.firstFrameReject = null;
+            }
 
-          scalePcmVolume(frame, this.volumePercent);
-          this.options.sendFrame(this.encoder.encode(frame));
+            scalePcmVolume(frame, this.volumePercent);
+            this.options.sendFrame(this.encoder.encode(frame));
 
-          // Темп реального времени: кадр каждые FRAME_MS.
-          const now = performance.now();
-          nextDeadline += FRAME_MS;
-          if (nextDeadline <= now + 1) {
-            nextDeadline = now; // отстали — сбрасываем расписание
-          } else if (this.stopped) {
-            return;
-          } else {
-            await sleep(nextDeadline - now);
+            // Темп реального времени: кадр каждые FRAME_MS.
+            const now = performance.now();
+            nextDeadline += FRAME_MS;
+            if (nextDeadline <= now + 1) {
+              nextDeadline = now; // отстали — сбрасываем расписание
+            } else if (this.stopped) {
+              return;
+            } else {
+              await sleep(nextDeadline - now);
+            }
           }
         }
+      } catch {
+        // stdout.destroy() в stop() рвёт поток (ERR_STREAM_PREMATURE_CLOSE и др.) —
+        // это штатное завершение остановки, а не ошибка воспроизведения.
       }
     })();
 
@@ -185,6 +190,8 @@ export class AudioPipeline {
       ffmpeg.stdout?.destroy();
       ffmpeg.kill("SIGKILL");
     }
+    // Если stop пришёл до первого кадра, start() всё ещё ждёт — не оставляем его висеть.
+    this.firstFrameReject?.(new Error("Конвейер остановлен до начала воспроизведения"));
     this.firstFrameResolve = null;
     this.firstFrameReject = null;
   }

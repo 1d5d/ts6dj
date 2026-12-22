@@ -5,15 +5,34 @@ services:
     container_name: ts6dj
     restart: unless-stopped
     env_file: .env
+    depends_on:
+      - bgutil-provider
     volumes:
-      # Здесь живёт identity бота (не теряйте её — иначе бот станет «новым» клиентом)
+      # Здесь живёт identity бота и кэш треков (не теряйте identity — иначе бот станет «новым» клиентом)
       - ts6dj-data:/app/data
-      # yt-dlp обновляет файл cookies после запросов — монтировать БЕЗ :ro
+      # Кэш yt-dlp (JS плееры, решатели) — не перекачивать после рестарта
+      - yt-dlp-cache:/home/bot/.cache/yt-dlp
+      # Cookies для yt-dlp (yt-dlp обновляет файл после запросов — БЕЗ :ro)
       - ./cookies.txt:/app/cookies.txt
     environment:
       - DATA_DIR=/app/data
       - YT_DLP_COOKIES=/app/cookies.txt
+      # Сервер PO-токенов (bgutil): плагин yt-dlp забирает токены отсюда
+      - YT_DLP_POT_BASE_URL=http://bgutil-provider:4416
+
+  # Генератор PO Token (Proof of Origin) для YouTube/BotGuard.
+  # С токенами yt-dlp не запускает JS-решатель на каждый трек: холодный старт ~2-3 с вместо ~9 с.
+  bgutil-provider:
+    image: brainicism/bgutil-ytdlp-pot-provider:latest
+    container_name: bgutil-provider
+    restart: unless-stopped
+    volumes:
+      - bgutil-cache:/home/bgutil
 
 volumes:
   ts6dj-data:
     name: ts6dj-data
+  yt-dlp-cache:
+    name: yt-dlp-cache
+  bgutil-cache:
+    name: bgutil-cache

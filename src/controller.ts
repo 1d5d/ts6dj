@@ -120,15 +120,17 @@ export class MusicController {
 
   /**
    * Добавляет трек: если ничего не играет — запускает сразу, иначе в очередь.
-   * Скачивание происходит при старте воспроизведения (или заранее — предзагрузкой).
+   *
+   * @param cachedPath путь к уже скачанному файлу (downloadTrackWithMeta),
+   *        чтобы контроллер не запускал yt-dlp второй раз.
    */
-  async add(track: TrackInfo, requestedBy: string, requestedByUID?: string): Promise<AddResult> {
+  async add(track: TrackInfo, requestedBy: string, requestedByUID?: string, cachedPath?: string): Promise<AddResult> {
     if (this.player.currentState === "idle" && !this.loading) {
       this.loading = true;
       this.currentRequestedBy = requestedBy;
       const epoch = this.epoch;
       try {
-        await this.startTrack(track, requestedBy, epoch);
+        await this.startTrack(track, requestedBy, epoch, cachedPath);
       } finally {
         this.loading = false;
       }
@@ -136,6 +138,7 @@ export class MusicController {
       return { started: true, position: null };
     }
     const position = this.queue.add({ track, requestedBy, requestedByUID });
+    if (position !== null) this.preloadNext(this.epoch); // новый трек в очереди — качаем вперёд
     return { started: false, position };
   }
 
@@ -163,9 +166,11 @@ export class MusicController {
     this.player.stop();
     this.currentFile = null;
     // Стартуем следующий трек параллельно: skip() не ждёт скачивание.
-    void this.startQueued(next, epoch).catch((error) => {
-      console.error("[controller] Ошибка старта после skip:", error);
-    });
+    void this.startQueued(next, epoch)
+      .catch((error) => {
+        console.error("[controller] Ошибка старта после skip:", error);
+      })
+      .finally(() => this.preloadNext(this.epoch));
     return { action: "next", nextTitle: next.track.title };
   }
 
@@ -191,12 +196,16 @@ export class MusicController {
   }
 
   removeAt(position: number): QueuedTrack | null {
-    return this.queue.removeAt(position);
+    const removed = this.queue.removeAt(position);
+    if (removed !== null) this.preloadNext(this.epoch);
+    return removed;
   }
 
   /** Очищает очередь, не трогая текущий трек. Возвращает число убранных треков. */
   clearQueue(): number {
-    return this.queue.clear();
+    const count = this.queue.clear();
+    this.preloadNext(this.epoch);
+    return count;
   }
 
   /** Автопауза, когда в канале никого, кроме бота. */

@@ -22,7 +22,6 @@ vi.mock("../src/audio/ytdlp.js", () => ({
   downloadTrack: (track: { id: string }) =>
     new Promise<string>((resolve) => setTimeout(() => resolve(`/cache/${track.id}.webm`), DOWNLOAD_DELAY_MS)),
 }));
-
 vi.mock("node:fs/promises", () => ({ unlink: vi.fn(async () => undefined) }));
 
 vi.mock("../src/audio/player.js", () => {
@@ -152,6 +151,29 @@ describe("MusicController.skip", () => {
   it("скип, когда ничего не играет — nothing", () => {
     const { controller } = makeController();
     expect(controller.skip()).toEqual({ action: "nothing", nextTitle: null });
+  });
+
+  it("трек с cachedPath стартует без скачивания", async () => {
+    const { controller, events } = makeController();
+    await controller.add(track("a"), "юзер", undefined, "/cache/already.webm");
+    expect(events.nowPlaying).toEqual(["Трек a"]);
+    expect(events.failed).toEqual([]);
+  });
+
+  it("добавление в очередь во время игры запускает предзагрузку нового трека", async () => {
+    const { controller, events } = makeController();
+    await controller.add(track("a"), "юзер");
+    const result = await controller.add(track("b"), "юзер");
+    expect(result.started).toBe(false);
+    // Ждём завершения предзагрузки: ошибка предзагрузки не всплывает,
+    // но если бы download не вызывался, в events.failed тоже было бы пусто —
+    // проверяем, что предзагрузка не ломает очередь.
+    await wait(DOWNLOAD_DELAY_MS + 100);
+    expect(events.failed).toEqual([]);
+    const skipResult = controller.skip();
+    expect(skipResult).toEqual({ action: "next", nextTitle: "Трек b" });
+    await wait(DOWNLOAD_DELAY_MS + 100);
+    expect(events.nowPlaying).toEqual(["Трек a", "Трек b"]);
   });
 
   it("последовательные скипы проигрывают очередь по порядку", async () => {
