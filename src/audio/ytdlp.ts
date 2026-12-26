@@ -1,6 +1,7 @@
 import { mkdir, readdir, rm, stat, utimes } from "node:fs/promises";
-import { join } from "node:path";
-import { spawn } from "node:child_process";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 
 /** Трек, найденный через yt-dlp (ещё без прямой ссылки на поток). */
 export interface TrackInfo {
@@ -71,9 +72,14 @@ const BASE_ARGS = [
 // он гарантированно есть в Docker-образе, без него не решается «n challenge» YouTube.
 const RUNTIME_ARGS = ["--js-runtimes", "node"];
 
-// mweb: клиент, для которого работает PO-токен flow (bgutil). tv-клиент по
-// умолчанию ходит без PO и каждый раз запускает JS-решатель (~7.5 с на CPU сервера).
-const PLAYER_CLIENT_ARGS = ["--extractor-args", "youtube:player_client=mweb,tv"];
+// tv_samsung + adPlaybackContext (пропатчен в ytdlp_worker.py) + GVS PO-токен
+// (fetch_pot=always): YouTube не отдаёт рекламные вставки, поэтому yt-dlp не
+// ждёт available_at (4–6 с), а googlevideo сразу отдаёт полный аудиопоток
+// формата 251 (opus ~130 kbps). Без fetch_pot=always такие ссылки дают 403.
+const PLAYER_CLIENT_ARGS = [
+  "--extractor-args",
+  "youtube:player_client=tv_samsung;use_ad_playback_context=true;fetch_pot=always",
+];
 
 // Прямые эфиры (например, 24/7 lofi-радио) не заканчиваются и никогда не
 // докачаются до after_move — yt-dlp должен пропускать их как неподходящие.
@@ -117,52 +123,256 @@ interface SpawnResult {
   readonly stderr: string;
 }
 
-function runYtdlp(args: readonly string[], timeoutMs: number, mode: "json" | "raw" = "json", signal?: AbortSignal): Promise<SpawnResult> {
-  return new Promise((resolve, reject) => {
-    const child = spawn("yt-dlp", [...(mode === "json" ? jsonArgs() : commonArgs()), ...args], {
-      stdio: ["ignore", "pipe", "pipe"],
-      // Своя группа процессов: при таймауте убиваем и дочерний ffmpeg yt-dlp,
-      // иначе он осиротеет и продолжит качать поток в .part.
-      detached: true,
-      signal,
-      // --no-warnings глушит предупреждения в stderr, но debug-поток плагинов
-      // yt-dlp пишет в stdout и не зависит от этого флага.
-      env: { ...process.env, YT_DLP_POT_BASE_URL: process.env.YT_DLP_POT_BASE_URL },
-    });
-    let stdout = "";
-    let stderr = "";
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      if (child.pid !== undefined) {
-        try {
-          process.kill(-child.pid, "SIGKILL");
-        } catch {
-          child.kill("SIGKILL");
-        }
-      }
-    }, timeoutMs);
+interface WorkerReply {
+  readonly rc: number;
+  readonly out: string;
+  readonly err: string;
+}
 
-    child.stdout.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString();
+interface PendingJob {
+  readonly args: readonly string[];
+  readonly timeoutMs: number;
+  readonly resolve: (result: SpawnResult) => void;
+  readonly reject: (error: Error) => void;
+  timer: NodeJS.Timeout | null;
+}
+
+interface WorkerSlot {
+  child: ChildProcessWithoutNullStreams | null;
+  current: PendingJob | null;
+  buffer: string;
+  stderrTail: string;
+}
+
+// yt-dlp — Python-программа: каждый запуск CLI стоит ~1 с на импорт и загрузку
+// 1748 экстракторов. Держим пул тёплых Python-воркеров (ytdlp_worker.py),
+// которые вызывают yt_dlp.main() in-process. 3 воркера: до 2 фоновых
+// предзагрузок из контроллера + свободный слот для интерактивного запроса.
+const WORKER_SCRIPT = resolve(dirname(fileURLToPath(import.meta.url)), "../../ytdlp_worker.py");
+const WORKER_POOL_SIZE = Math.max(1, Number.parseInt(process.env.YTDLP_WORKERS ?? "3", 10) || 3);
+const WORKER_STDERR_TAIL = 4096;
+
+const workerSlots: WorkerSlot[] = [];
+const workerQueue: PendingJob[] = [];
+let workersShuttingDown = false;
+
+function clearJob(job: PendingJob): void {
+  if (job.timer !== null) {
+    clearTimeout(job.timer);
+    job.timer = null;
+  }
+}
+
+function killWorker(slot: WorkerSlot): void {
+  const child = slot.child;
+  slot.child = null;
+  slot.buffer = "";
+  slot.stderrTail = "";
+  if (child === null) return;
+  child.stdout.removeAllListeners();
+  child.stderr.removeAllListeners();
+  child.stdin.removeAllListeners();
+  child.removeAllListeners();
+  try {
+    child.stdin.destroy();
+  } catch {
+    // поток уже закрыт
+  }
+  try {
+    if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
+    else child.kill("SIGKILL");
+  } catch {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // процесс уже завершился
+    }
+  }
+}
+
+function ensureWorker(slot: WorkerSlot): void {
+  if (slot.child !== null) return;
+  slot.buffer = "";
+  slot.stderrTail = "";
+  let child: ChildProcessWithoutNullStreams;
+  try {
+    child = spawn("python3", [WORKER_SCRIPT], {
+      stdio: ["pipe", "pipe", "pipe"],
+      // Своя группа процессов: при таймауте/остановке убиваем и дочерний
+      // ffmpeg yt-dlp, чтобы он не осиротел и не продолжал качать .part.
+      detached: true,
+      env: { ...process.env },
     });
-    child.stderr.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString();
-    });
-    child.on("error", (err) => {
-      clearTimeout(timer);
-      reject(new YtdlpError("network", `Не удалось запустить yt-dlp: ${String(err)}`));
-    });
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      if (timedOut) {
-        reject(new YtdlpError("network", `yt-dlp не ответил за ${timeoutMs} мс`));
-        return;
+  } catch (error) {
+    throw new YtdlpError("network", `Не удалось запустить yt-dlp: ${String(error)}`);
+  }
+  slot.child = child;
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  // EPIPE при записи в уже упавший воркер не должен ронять процесс Node.
+  child.stdin.on("error", (error) => {
+    if (slot.child !== child) return;
+    const job = slot.current;
+    slot.current = null;
+    if (job !== null) {
+      clearJob(job);
+      job.reject(new YtdlpError("network", `Не удалось отправить запрос yt-dlp: ${String(error)}`));
+    }
+    killWorker(slot);
+    dispatchQueue();
+  });
+  child.stderr.on("data", (chunk: string) => {
+    if (slot.child !== child) return;
+    slot.stderrTail = (slot.stderrTail + chunk).slice(-WORKER_STDERR_TAIL);
+  });
+  child.stdout.on("data", (chunk: string) => {
+    if (slot.child !== child) return;
+    slot.buffer += chunk;
+    let settled = false;
+    let failed = false;
+    let newline = slot.buffer.indexOf("\n");
+    while (newline !== -1) {
+      const line = slot.buffer.slice(0, newline);
+      slot.buffer = slot.buffer.slice(newline + 1);
+      newline = slot.buffer.indexOf("\n");
+      if (line.trim().length === 0) continue;
+      let reply: WorkerReply;
+      try {
+        reply = JSON.parse(line) as WorkerReply;
+      } catch (error) {
+        const job = slot.current;
+        slot.current = null;
+        if (job !== null) {
+          clearJob(job);
+          job.reject(new YtdlpError("network", `Некорректный ответ yt-dlp: ${String(error)}`));
+        }
+        killWorker(slot);
+        failed = true;
+        break;
       }
-      resolve({ code, stdout, stderr });
-    });
+      const job = slot.current;
+      if (job === null) continue;
+      slot.current = null;
+      clearJob(job);
+      job.resolve({ code: reply.rc, stdout: reply.out, stderr: reply.err });
+      settled = true;
+    }
+    if (failed || settled) dispatchQueue();
+  });
+  child.on("error", (error) => {
+    if (slot.child !== child) return;
+    slot.child = null;
+    const job = slot.current;
+    slot.current = null;
+    if (job !== null) {
+      clearJob(job);
+      job.reject(new YtdlpError("network", `Не удалось запустить yt-dlp: ${String(error)}`));
+    }
+    dispatchQueue();
+  });
+  child.on("close", (code, signal) => {
+    if (slot.child !== child) return;
+    slot.child = null;
+    const job = slot.current;
+    slot.current = null;
+    if (job !== null) {
+      clearJob(job);
+      const detail = slot.stderrTail.trim().slice(-500);
+      const reason = signal ?? code ?? "?";
+      job.reject(
+        new YtdlpError("network", `yt-dlp завершился неожиданно (${reason})${detail.length > 0 ? `: ${detail}` : ""}`),
+      );
+    }
+    dispatchQueue();
   });
 }
+
+function startJob(slot: WorkerSlot, job: PendingJob): void {
+  if (workersShuttingDown) {
+    clearJob(job);
+    job.reject(new YtdlpError("network", "yt-dlp остановлен"));
+    return;
+  }
+  try {
+    ensureWorker(slot);
+  } catch (error) {
+    clearJob(job);
+    job.reject(error instanceof Error ? error : new Error(String(error)));
+    dispatchQueue();
+    return;
+  }
+  const child = slot.child;
+  if (child === null || child.stdin === null || child.stdin.destroyed) {
+    clearJob(job);
+    job.reject(new YtdlpError("network", "yt-dlp недоступен"));
+    killWorker(slot);
+    dispatchQueue();
+    return;
+  }
+  slot.current = job;
+  slot.buffer = "";
+  job.timer = setTimeout(() => {
+    if (slot.current !== job) return;
+    slot.current = null;
+    clearJob(job);
+    job.reject(new YtdlpError("network", `yt-dlp не ответил за ${job.timeoutMs} мс`));
+    killWorker(slot);
+    dispatchQueue();
+  }, job.timeoutMs);
+  try {
+    child.stdin.write(`${JSON.stringify({ args: job.args })}\n`);
+  } catch (error) {
+    slot.current = null;
+    clearJob(job);
+    job.reject(new YtdlpError("network", `Не удалось отправить запрос yt-dlp: ${String(error)}`));
+    killWorker(slot);
+    dispatchQueue();
+  }
+}
+
+function dispatchQueue(): void {
+  while (workerQueue.length > 0) {
+    let slot = workerSlots.find((s) => s.current === null && s.child !== null);
+    if (slot === undefined) {
+      if (workerSlots.length < WORKER_POOL_SIZE) {
+        slot = { child: null, current: null, buffer: "", stderrTail: "" };
+        workerSlots.push(slot);
+      } else {
+        slot = workerSlots.find((s) => s.current === null);
+        if (slot === undefined) return; // все воркеры заняты — ждём освобождения
+      }
+    }
+    const job = workerQueue.shift();
+    if (job === undefined) return;
+    startJob(slot, job);
+  }
+}
+
+/** Заранее поднимает одного воркера, чтобы импорт yt_dlp не попадал в первый запрос. */
+export function prewarmYtdlp(): void {
+  if (workerSlots.length > 0) return;
+  const slot: WorkerSlot = { child: null, current: null, buffer: "", stderrTail: "" };
+  workerSlots.push(slot);
+  try {
+    ensureWorker(slot);
+  } catch {
+    workerSlots.pop();
+  }
+}
+
+function runYtdlp(args: readonly string[], timeoutMs: number, mode: "json" | "raw" = "json"): Promise<SpawnResult> {
+  const fullArgs = [...(mode === "json" ? jsonArgs() : commonArgs()), ...args];
+  return new Promise((resolve, reject) => {
+    const job: PendingJob = { args: fullArgs, timeoutMs, resolve, reject, timer: null };
+    workerQueue.push(job);
+    dispatchQueue();
+  });
+}
+
+process.once("exit", () => {
+  workersShuttingDown = true;
+  for (const slot of workerSlots) killWorker(slot);
+});
 
 function parseJson(stdout: string): Record<string, unknown> {
   // yt-dlp может выдать мусорные строки до/после JSON — берём от первой { до последней }.

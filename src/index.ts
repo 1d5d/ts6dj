@@ -2,12 +2,16 @@ import { handleChatMessage, type ChatRouterDeps } from "./ts/chat.js";
 import { connectBot } from "./ts/connection.js";
 import { SearchSessions } from "./queue/search.js";
 import { MusicController } from "./controller.js";
+import { prewarmYtdlp } from "./audio/ytdlp.js";
 import { loadConfig } from "./config.js";
 import { ru } from "./i18n/ru.js";
 import type { Client } from "@honeybbq/teamspeak/client";
 
 async function main(): Promise<void> {
   const config = loadConfig();
+  // Поднимаем тёплый yt-dlp воркер заранее, чтобы импорт Python не попадал
+  // в задержку первого запроса.
+  prewarmYtdlp();
   const searches = new SearchSessions();
   let controller: MusicController | null = null;
   let client: Client | null = null;
