@@ -4,6 +4,10 @@ services:
     image: ts6dj:latest
     container_name: ts6dj
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     env_file: .env
     depends_on:
       - bgutil-provider
@@ -26,6 +30,10 @@ services:
     image: brainicism/bgutil-ytdlp-pot-provider:latest
     container_name: bgutil-provider
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     volumes:
       - bgutil-cache:/home/bgutil
 

@@ -42,7 +42,7 @@ export function classifyYtdlpError(stderr: string): YtdlpErrorKind {
   if (s.includes("confirm your age") || s.includes("age-restricted") || s.includes("inappropriate")) {
     return "age";
   }
-  if (s.includes("is live") || s.includes("live event will begin")) {
+  if (s.includes("is live") || s.includes("live event will begin") || s.includes("does not pass filter")) {
     return "live";
   }
   if (
@@ -74,6 +74,16 @@ const RUNTIME_ARGS = ["--js-runtimes", "node"];
 // mweb: клиент, для которого работает PO-токен flow (bgutil). tv-клиент по
 // умолчанию ходит без PO и каждый раз запускает JS-решатель (~7.5 с на CPU сервера).
 const PLAYER_CLIENT_ARGS = ["--extractor-args", "youtube:player_client=mweb,tv"];
+
+// Прямые эфиры (например, 24/7 lofi-радио) не заканчиваются и никогда не
+// докачаются до after_move — yt-dlp должен пропускать их как неподходящие.
+const NO_LIVE_ARGS = ["--match-filter", "!is_live"];
+
+/** yt-dlp пропустил все кандидаты из-за фильтра «не прямой эфир» (exit code 0). */
+function skippedLive(stdout: string, stderr: string): boolean {
+  const s = `${stdout}\n${stderr}`.toLowerCase();
+  return s.includes("does not pass filter") || s.includes("!is_live");
+}
 
 const JSON_ARGS = [...BASE_ARGS, ...RUNTIME_ARGS, "--flat-playlist", "--dump-single-json"];
 
@@ -111,6 +121,9 @@ function runYtdlp(args: readonly string[], timeoutMs: number, mode: "json" | "ra
   return new Promise((resolve, reject) => {
     const child = spawn("yt-dlp", [...(mode === "json" ? jsonArgs() : commonArgs()), ...args], {
       stdio: ["ignore", "pipe", "pipe"],
+      // Своя группа процессов: при таймауте убиваем и дочерний ffmpeg yt-dlp,
+      // иначе он осиротеет и продолжит качать поток в .part.
+      detached: true,
       signal,
       // --no-warnings глушит предупреждения в stderr, но debug-поток плагинов
       // yt-dlp пишет в stdout и не зависит от этого флага.
@@ -121,7 +134,13 @@ function runYtdlp(args: readonly string[], timeoutMs: number, mode: "json" | "ra
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGKILL");
+      if (child.pid !== undefined) {
+        try {
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          child.kill("SIGKILL");
+        }
+      }
     }, timeoutMs);
 
     child.stdout.on("data", (chunk: Buffer) => {
@@ -336,11 +355,20 @@ export async function downloadTrack(
 ): Promise<string> {
   await mkdir(cacheDir, { recursive: true });
   const pattern = join(cacheDir, `${track.id}.%(ext)s`);
-  const { code, stderr } = await runYtdlp(["--no-playlist", "-f", "bestaudio/best", "-o", pattern, track.webpageUrl], timeoutMs, "raw");
+  const { code, stdout, stderr } = await runYtdlp(
+    [...NO_LIVE_ARGS, "--no-playlist", "-f", "bestaudio/best", "-o", pattern, track.webpageUrl],
+    timeoutMs,
+    "raw",
+  );
   if (code !== 0) throw new YtdlpError(classifyYtdlpError(stderr), stderr.trim());
   const files = await readdir(cacheDir);
   const downloaded = files.find((name) => name.startsWith(`${track.id}.`) && !name.endsWith(".part"));
-  if (downloaded === undefined) throw new YtdlpError("unknown", "файл трека не найден после загрузки");
+  if (downloaded === undefined) {
+    // Единственный match-filter — !is_live, поэтому пустой успешный результат
+    // означает, что трек (прямой эфир) был отфильтрован.
+    if (code === 0 || skippedLive(stdout, stderr)) throw new YtdlpError("live", "прямые трансляции не поддерживаются");
+    throw new YtdlpError("unknown", "файл трека не найден после загрузки");
+  }
   return join(cacheDir, downloaded);
 }
 
@@ -376,7 +404,7 @@ export interface TrackWithMeta {
  * завершения загрузки. Экономит второй вызов yt-dlp (~8–9 с) по сравнению
  * с resolveStream + downloadTrack.
  *
- * @param source ссылка на видео, либо «ytsearch1:запрос» (скачает первый результат).
+ * @param source ссылка на видео, либо «ytsearchN:запрос» (скачает первый не-live результат).
  */
 export async function downloadTrackWithMeta(
   source: string,
@@ -388,6 +416,9 @@ export async function downloadTrackWithMeta(
   // отдаёт реальные id/title/duration после загрузки.
   const pattern = join(cacheDir, "%(id)s.%(ext)s");
   const args = [
+    ...NO_LIVE_ARGS,
+    "--max-downloads",
+    "1",
     "--no-playlist",
     "-f",
     "bestaudio/best",
@@ -398,12 +429,20 @@ export async function downloadTrackWithMeta(
     source,
   ];
   const { code, stdout, stderr } = await runYtdlp(args, timeoutMs, "raw");
-  if (code !== 0) throw new YtdlpError(classifyYtdlpError(stderr), stderr.trim());
+  // --max-downloads завершает работу кодом 101 (DownloadCancelled) сразу после
+  // успешной загрузки первого трека — для нас это штатный успех.
+  if (code !== 0 && code !== 101) throw new YtdlpError(classifyYtdlpError(stderr), stderr.trim());
 
   // after_move-строка — последняя непустая строка stdout (json-принтов нет в raw-режиме).
   const lines = stdout.split("\n").filter((l) => l.trim().length > 0);
   const meta = parseAfterMoveMeta(lines[lines.length - 1] ?? "");
-  if (meta === null) throw new YtdlpError("unknown", "yt-dlp не вернул метаданные после загрузки");
+  if (meta === null) {
+    // --print переводит yt-dlp в quiet-режим, поэтому сообщение «does not pass
+    // filter» не печатается. Код 0 и пустой stdout при нашем единственном
+    // фильтре !is_live означают, что все кандидаты — прямые эфиры.
+    if (code === 0 || skippedLive(stdout, stderr)) throw new YtdlpError("live", "прямые трансляции не поддерживаются");
+    throw new YtdlpError("unknown", "yt-dlp не вернул метаданные после загрузки");
+  }
 
   const files = await readdir(cacheDir);
   const downloaded = files.find((name) => name.startsWith(`${meta.id}.`) && !name.endsWith(".part"));

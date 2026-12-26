@@ -58,6 +58,7 @@ describe("classifyYtdlpError", () => {
     expect(classifyYtdlpError("ERROR: [youtube] Video unavailable")).toBe("unavailable");
     expect(classifyYtdlpError("Sign in to confirm you're not a bot")).toBe("auth");
     expect(classifyYtdlpError("confirm your age")).toBe("age");
+    expect(classifyYtdlpError("[download] lofi radio does not pass filter (!is_live), skipping")).toBe("live");
     expect(classifyYtdlpError("unable to download webpage: timed out")).toBe("network");
     expect(classifyYtdlpError("что-то непонятное")).toBe("unknown");
   });

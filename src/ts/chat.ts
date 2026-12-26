@@ -161,10 +161,11 @@ async function handlePlay(deps: ChatRouterDeps, event: TextMessageEvent, argumen
     return;
   }
 
-  // 4. Текстовый запрос: ytsearch1 качает первый результат тем же вызовом.
+  // 4. Текстовый запрос: ytsearch5, yt-dlp пропускает прямые эфиры (--match-filter !is_live)
+  // и качает первый обычный трек (--max-downloads 1).
   try {
     await reply(deps, event, ru.searchFetching(argument));
-    const withMeta = await downloadTrackWithMeta(`ytsearch1:${argument}`, config.cacheDir);
+    const withMeta = await downloadTrackWithMeta(`ytsearch5:${argument}`, config.cacheDir);
     await addAndReport(deps, event, {
       id: withMeta.id,
       title: withMeta.title,
