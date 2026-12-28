@@ -72,13 +72,14 @@ const BASE_ARGS = [
 // он гарантированно есть в Docker-образе, без него не решается «n challenge» YouTube.
 const RUNTIME_ARGS = ["--js-runtimes", "node"];
 
-// tv_samsung + adPlaybackContext (пропатчен в ytdlp_worker.py) + GVS PO-токен
-// (fetch_pot=always): YouTube не отдаёт рекламные вставки, поэтому yt-dlp не
-// ждёт available_at (4–6 с), а googlevideo сразу отдаёт полный аудиопоток
-// формата 251 (opus ~130 kbps). Без fetch_pot=always такие ссылки дают 403.
+// tv_samsung + GVS PO-токен (fetch_pot=always): полноценный аудиопоток 251
+// (opus ~130 kbps). use_ad_playback_context больше не используем: после
+// изменения YouTube такие URL отдают 403 на полной загрузке. С обычным
+// запросом tv_samsung yt-dlp пережидает рекламную паузу (~5 с), зато трек
+// гарантированно скачивается.
 const PLAYER_CLIENT_ARGS = [
   "--extractor-args",
-  "youtube:player_client=tv_samsung;use_ad_playback_context=true;fetch_pot=always",
+  "youtube:player_client=tv_samsung;fetch_pot=always",
 ];
 
 // Прямые эфиры (например, 24/7 lofi-радио) не заканчиваются и никогда не
