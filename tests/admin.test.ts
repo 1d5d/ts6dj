@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -451,6 +451,52 @@ describe("админ-панель: API", () => {
     expect(text).toContain("вторая строка");
   });
 
+  it("превью: проксирует с i.ytimg.com, проверяет доступ и кэширует", async () => {
+    const id = "ThumbTest_1";
+    const realFetch = globalThis.fetch;
+    let calls = 0;
+    vi.stubGlobal("fetch", (...args: Parameters<typeof fetch>) => {
+      const input = args[0];
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith("https://i.ytimg.com/")) {
+        calls++;
+        if (url.endsWith("/mqdefault.jpg")) {
+          return Promise.resolve(
+            new Response(new Uint8Array([0xff, 0xd8, 0xff, 0x01]), {
+              status: 200,
+              headers: { "Content-Type": "image/jpeg; charset=binary" },
+            }),
+          );
+        }
+        return Promise.resolve(new Response("not found", { status: 404 }));
+      }
+      return realFetch(...args);
+    });
+    try {
+      const unauth = await fetch(`http://127.0.0.1:${ctx.port}/api/thumb/${id}`);
+      expect(unauth.status).toBe(401);
+
+      const bad = await request(ctx.port, "GET", "/api/thumb/bad.id", { cookie });
+      expect(bad.status).toBe(400);
+
+      const res = await fetch(`http://127.0.0.1:${ctx.port}/api/thumb/${id}`, {
+        headers: { Cookie: cookie },
+      });
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toBe("image/jpeg");
+      expect(res.headers.get("cache-control")).toContain("max-age=86400");
+      expect(Array.from(new Uint8Array(await res.arrayBuffer()))).toEqual([0xff, 0xd8, 0xff, 0x01]);
+
+      const second = await fetch(`http://127.0.0.1:${ctx.port}/api/thumb/${id}`, {
+        headers: { Cookie: cookie },
+      });
+      expect(second.status).toBe(200);
+      expect(calls).toBe(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("статика и заголовки безопасности, 404 и лимит тела", async () => {
     const page = await fetch(`http://127.0.0.1:${ctx.port}/`);
     expect(page.status).toBe(200);
@@ -461,9 +507,13 @@ describe("админ-панель: API", () => {
     expect(pageHtml).toContain('id="vol-step"');
     expect(pageHtml).toContain('id="vol-plus"');
     expect(pageHtml).toContain('id="vol-minus"');
+    expect(pageHtml).toContain('id="np-thumb"');
     expect(pageHtml).not.toContain('type="range"');
     const js = await fetch(`http://127.0.0.1:${ctx.port}/app.js`);
     expect(js.status).toBe(200);
+    const jsText = await js.text();
+    expect(jsText).toContain("/api/thumb/");
+    expect(jsText).toContain("thumbHtml");
     const css = await fetch(`http://127.0.0.1:${ctx.port}/app.css`);
     expect(css.status).toBe(200);
     const missing = await request(ctx.port, "GET", "/nope");

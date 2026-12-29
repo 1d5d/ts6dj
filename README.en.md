@@ -209,6 +209,10 @@ Sections:
 - **Status** — TS connection, uptime, track cache (size/limit), yt-dlp workers,
   cookies/PO provider; cache cleanup and bot restart (Docker brings the container
   back thanks to `restart: unless-stopped`).
+- **Video thumbnails** — previews in search, queue and header (now playing).
+  Images are fetched server-side via `GET /api/thumb/<id>` (auth required) from
+  i.ytimg.com and cached in memory, so the client browser does not need YouTube
+  access.
 
 Access and security:
 

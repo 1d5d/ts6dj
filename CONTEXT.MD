@@ -160,36 +160,12 @@ n-challenge с ~3–4 с до ~0.5 с на слабом CPU. Кэш лежит �
   `data/admin-state.json` (повреждённый файл → дефолты с warning). `breakerSnapshot`
   через `playerPoolStatus()`, `resetCandidateBreaker()`, `probeCandidate()` (тест
   кандидата без влияния на breaker; на панели — асинхронная задача с опросом).
-- Правки контроллера для панели: `Queue.moveAt`/`moveInQueue`, `cacheStats`,
-  `clearCache` (файл текущего трека сохраняется), полный `nowPlayingInfo` с `id`/
-  `webpageUrl`, `positionSec`. `stopAll()` и `skip()` сбрасывают `loading` и
-  инкрементируют `epoch`, чтобы отменить подвисшие старты.
-- Мок-тесты `chat`/`controller` мокают `../src/audio/ytdlp.js`: при добавлении
-  экспортов в `ytdlp.ts` обновляйте моки, если они импортируются в тестируемых модулях.
-
-- Панель включается только при заданных `ADMIN_USER` и `ADMIN_PASSWORD`; стартует
-  до подключения к TeamSpeak, поэтому доступна и при недоступном TS.
-- Стек без новых зависимостей: `node:http` (или `node:https` при
-  `ADMIN_TLS_CERT`+`ADMIN_TLS_KEY`), статика инлайном в `src/admin/ui.ts` (в Docker
-  копируется только `dist/`). API: состояние, очередь (add/search/remove/move/clear),
-  плеер (pause/resume/skip/stop/volume/radio), логи (буфер + SSE), пул конфигураций
-  (toggle/order/reset/test), очистка кэша, перезапуск.
-- Авторизация: форма входа → сессия в памяти (cookie `HttpOnly; SameSite=Strict`,
-  `Secure` при HTTPS, TTL 12 ч), сравнение пароля timing-safe, 5 неудачных попыток
-  с IP → блок 5 минут. CSRF: заголовок `X-Requested-With: ts6dj-admin` + сверка
-  `Origin` с `Host` для всех POST. Заголовки CSP/nosniff/X-Frame-Options.
-- Docker и bind: внутри контейнера `ADMIN_BIND=0.0.0.0` (задан в compose), а
-  наружный доступ управляется пробросом `ports: ${ADMIN_PUBLISH:-127.0.0.1:8080}:…`.
-  Вне Docker действует `ADMIN_BIND` (по умолчанию `127.0.0.1:8080`). Bind не на
-  loopback без TLS пишет предупреждение в лог.
-- Логи: `LogCapture` перехватывает `console.log/info/debug/warn/error` при старте
-  панели, держит последние 2000 строк и опционально дублирует в `LOG_FILE`
-  (в compose: `/app/data/bot.log`). Живой хвост — SSE `/api/logs/stream`.
-- Пул конфигураций: поверх `PLAYER_CANDIDATES` работает рантайм-реестр
-  (порядок + выключенные) в `ytdlp.ts`; `configurePlayerPool(path)` загружает/сохраняет
-  `data/admin-state.json` (повреждённый файл → дефолты с warning). Снимок breaker —
-  `playerPoolStatus()`, сброс — `resetCandidateBreaker()`, тест — `probeCandidate()`
-  (без влияния на breaker; на панели — асинхронная задача с опросом).
+- Превью видео: `GET /api/thumb/:id` (авторизованный) проксирует
+  `https://i.ytimg.com/vi/<id>/mqdefault.jpg` (fallback `hqdefault.jpg`), id
+  валидируется `[A-Za-z0-9_-]{1,64}`, таймаут 5 c, LRU-кэш в памяти на 200
+  записей, `Cache-Control: private, max-age=86400, immutable`. UI показывает
+  превью в поиске, очереди и шапке; при ошибке `img` скрывается. Клиенту доступ
+  к YouTube не нужен, CSP не расширяется (same-origin).
 - Правки контроллера для панели: `Queue.moveAt`/`moveInQueue`, `cacheStats`,
   `clearCache` (файл текущего трека сохраняется), полный `nowPlayingInfo` с `id`/
   `webpageUrl`, `positionSec`. `stopAll()` и `skip()` сбрасывают `loading` и

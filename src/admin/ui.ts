@@ -23,9 +23,14 @@ header h1 { margin: 0; font-size: 18px; }
 .pill { padding: 2px 10px; border-radius: 999px; font-size: 12px; border: 1px solid var(--border); }
 .pill.ok { color: var(--ok); border-color: #2c5a33; }
 .pill.bad { color: var(--bad); border-color: #6b2a27; }
-.np { flex: 1; min-width: 200px; }
+.np { flex: 1; min-width: 200px; display: flex; align-items: center; gap: 10px; }
+.np-text { min-width: 0; flex: 1; }
 .np-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .np-meta { color: var(--muted); font-size: 12px; }
+.thumb { width: 96px; height: 54px; object-fit: cover; border-radius: 4px; background: #0b0d10; flex: none; display: block; }
+.np-thumb { width: 80px; height: 45px; }
+.thumb-queue { width: 64px; height: 36px; }
+.q-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .transport { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .vol-ctrl { display: flex; align-items: center; gap: 4px; }
 .vol-ctrl input[type="number"] { width: 64px; text-align: center; padding: 6px 4px; }
@@ -89,8 +94,11 @@ export const appHtml = `<!doctype html>
     <h1>ts6dj</h1>
     <span id="ts-status" class="pill bad">TeamSpeak: …</span>
     <div class="np">
-      <div id="np-title" class="np-title">—</div>
-      <div id="np-meta" class="np-meta"></div>
+      <img id="np-thumb" class="thumb np-thumb hidden" alt="" loading="lazy" decoding="async">
+      <div class="np-text">
+        <div id="np-title" class="np-title">—</div>
+        <div id="np-meta" class="np-meta"></div>
+      </div>
     </div>
     <div class="transport">
       <button id="btn-pause" title="Пауза">⏸</button>
@@ -219,6 +227,37 @@ export const appJs = `'use strict';
       return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
     });
   }
+  function thumbUrl(id) {
+    return '/api/thumb/' + encodeURIComponent(id);
+  }
+  function thumbHtml(id, cls) {
+    if (!id) return '';
+    return '<img class="thumb ' + cls + '" src="' + esc(thumbUrl(id)) + '" alt="" loading="lazy" decoding="async">';
+  }
+  function setThumb(img, id) {
+    if (!id) {
+      img.classList.add('hidden');
+      img.removeAttribute('src');
+      img.removeAttribute('data-id');
+      img.removeAttribute('data-failed');
+      return;
+    }
+    if (img.getAttribute('data-id') === id) {
+      if (img.getAttribute('data-failed') !== '1') img.classList.remove('hidden');
+      return;
+    }
+    img.setAttribute('data-id', id);
+    img.removeAttribute('data-failed');
+    img.classList.remove('hidden');
+    img.src = thumbUrl(id);
+  }
+  document.addEventListener('error', function (ev) {
+    var img = ev.target;
+    if (img && img.tagName === 'IMG' && img.classList && img.classList.contains('thumb')) {
+      img.setAttribute('data-failed', '1');
+      img.classList.add('hidden');
+    }
+  }, true);
   function fmtDuration(sec) {
     if (sec == null || !isFinite(sec)) return '?:??';
     sec = Math.max(0, Math.floor(sec));
@@ -284,9 +323,11 @@ export const appJs = `'use strict';
     if (np) {
       $('np-title').textContent = np.title;
       $('np-meta').textContent = (np.positionLabel || '') + ' · запросил ' + np.requestedBy;
+      setThumb($('np-thumb'), np.id);
     } else {
       $('np-title').textContent = d.state === 'loading' ? 'Загрузка…' : 'Ничего не играет';
       $('np-meta').textContent = d.state ? ('состояние: ' + d.state) : 'бот не подключён';
+      setThumb($('np-thumb'), null);
     }
     var volInput = $('vol');
     volInput.max = d.volumeMax;
@@ -319,7 +360,7 @@ export const appJs = `'use strict';
       var title = q.webpageUrl
         ? '<a href="' + esc(q.webpageUrl) + '" target="_blank" rel="noopener">' + esc(q.title) + '</a>'
         : esc(q.title);
-      return '<tr><td>' + q.position + '</td><td>' + title + '</td><td>' + fmtDuration(q.durationSec) + '</td><td>' + esc(q.requestedBy) + '</td>' +
+      return '<tr><td>' + q.position + '</td><td><div class="q-title">' + thumbHtml(q.id, 'thumb-queue') + '<span class="grow">' + title + '</span></div></td><td>' + fmtDuration(q.durationSec) + '</td><td>' + esc(q.requestedBy) + '</td>' +
         '<td class="actions">' +
         '<button data-act="up" data-pos="' + q.position + '" title="Выше"' + (q.position <= 1 ? ' disabled' : '') + '>↑</button>' +
         '<button data-act="down" data-pos="' + q.position + '" title="Ниже"' + (q.position >= d.queue.length ? ' disabled' : '') + '>↓</button>' +
@@ -359,7 +400,7 @@ export const appJs = `'use strict';
   function renderSearch() {
     if (state.searchResults.length === 0) { $('search-results').innerHTML = ''; return; }
     $('search-results').innerHTML = state.searchResults.map(function (t, i) {
-      return '<div class="search-row"><span class="grow">' + esc(t.title) + ' <span class="muted">[' + fmtDuration(t.durationSec) + ']</span></span>' +
+      return '<div class="search-row">' + thumbHtml(t.id, 'thumb-search') + '<span class="grow">' + esc(t.title) + ' <span class="muted">[' + fmtDuration(t.durationSec) + ']</span></span>' +
         '<button data-sact="normal" data-i="' + i + '">В очередь</button>' +
         '<button data-sact="next" data-i="' + i + '">Следующим</button>' +
         '<button data-sact="now" data-i="' + i + '">Сейчас</button></div>';

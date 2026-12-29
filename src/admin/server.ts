@@ -27,6 +27,10 @@ import { appCss, appHtml, appJs } from "./ui.js";
 const ADMIN_REQUESTER = "админ-панель";
 const DEFAULT_PROBE_SOURCE = "https://www.youtube.com/watch?v=A2VpR8HahKc";
 const MAX_BODY_BYTES = 64 * 1024;
+const THUMB_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const THUMB_CACHE_MAX = 200;
+const THUMB_MAX_BYTES = 512 * 1024;
+const THUMB_TIMEOUT_MS = 5000;
 
 export interface AdminDeps {
   readonly config: Config;
@@ -49,7 +53,81 @@ interface ProbeTask {
   result?: CandidateProbeResult | undefined;
 }
 
+interface CachedThumb {
+  readonly contentType: string;
+  readonly data: Buffer;
+}
+
 const probeTasks = new Map<string, ProbeTask>();
+const thumbCache = new Map<string, CachedThumb>();
+const thumbInFlight = new Map<string, Promise<CachedThumb | null>>();
+
+async function fetchThumbnail(id: string): Promise<CachedThumb | null> {
+  const cached = thumbCache.get(id);
+  if (cached !== undefined) {
+    // Освежаем позицию в LRU.
+    thumbCache.delete(id);
+    thumbCache.set(id, cached);
+    return cached;
+  }
+  const pending = thumbInFlight.get(id);
+  if (pending !== undefined) return pending;
+
+  const promise = (async (): Promise<CachedThumb | null> => {
+    for (const file of ["mqdefault.jpg", "hqdefault.jpg"]) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), THUMB_TIMEOUT_MS);
+      try {
+        const response = await fetch(`https://i.ytimg.com/vi/${id}/${file}`, {
+          signal: controller.signal,
+        });
+        if (!response.ok) continue;
+        const contentType = (response.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+        if (!contentType.startsWith("image/")) continue;
+        const data = Buffer.from(await response.arrayBuffer());
+        if (data.length === 0 || data.length > THUMB_MAX_BYTES) continue;
+        const entry: CachedThumb = { contentType, data };
+        thumbCache.set(id, entry);
+        while (thumbCache.size > THUMB_CACHE_MAX) {
+          const oldest = thumbCache.keys().next().value;
+          if (oldest === undefined) break;
+          thumbCache.delete(oldest);
+        }
+        return entry;
+      } catch {
+        // Пробуем следующий размер; при неудаче всех — 404.
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    return null;
+  })();
+
+  thumbInFlight.set(id, promise);
+  try {
+    return await promise;
+  } finally {
+    thumbInFlight.delete(id);
+  }
+}
+
+async function handleThumbnail(idRaw: string, res: ServerResponse): Promise<void> {
+  let id: string;
+  try {
+    id = decodeURIComponent(idRaw);
+  } catch {
+    return sendError(res, 400, "некорректный id видео");
+  }
+  if (!THUMB_ID_RE.test(id)) return sendError(res, 400, "некорректный id видео");
+  const thumb = await fetchThumbnail(id);
+  if (thumb === null) return sendError(res, 404, "превью недоступно");
+  res.writeHead(200, {
+    "Content-Type": thumb.contentType,
+    "Content-Length": String(thumb.data.length),
+    "Cache-Control": "private, max-age=86400, immutable",
+  });
+  res.end(thumb.data);
+}
 
 function trimProbeTasks(): void {
   if (probeTasks.size <= 50) return;
@@ -507,6 +585,10 @@ async function handleRequest(
     return sendJson(res, 200, { lines: deps.capture.snapshot(sinceId), nextId: deps.capture.nextLineId });
   }
   if (method === "GET" && path === "/api/logs/stream") return handleLogStream(deps, url, req, res);
+
+  if (method === "GET" && path.startsWith("/api/thumb/")) {
+    return await handleThumbnail(path.slice("/api/thumb/".length), res);
+  }
 
   if (method === "GET" && path === "/api/players") {
     return sendJson(res, 200, { candidates: playerPoolStatus() });
