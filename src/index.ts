@@ -7,16 +7,11 @@ import { loadConfig } from "./config.js";
 import { LogCapture } from "./admin/logcapture.js";
 import { startAdminServer, type AdminServer } from "./admin/server.js";
 import {
-  applyDefaultAvatar,
-  applyTrackAvatar,
-  clearBotAvatar,
   configureAvatarState,
   configureDefaultAvatar,
   getVinylMode,
-  setVinylMode,
-  type AvatarPreview,
-  type VinylMode,
 } from "./ts/avatar.js";
+import { AvatarManager } from "./avatarManager.js";
 import { ru } from "./i18n/ru.js";
 import type { Client } from "@honeybbq/teamspeak/client";
 import { join } from "node:path";
@@ -35,6 +30,15 @@ async function main(): Promise<void> {
   // Настройки аватарки (режим пластинки vinyl-preview) и дефолтная картинка.
   configureAvatarState(join(config.dataDir, "avatar-state.json"), config.avatarVinylMode);
   configureDefaultAvatar(config.avatarDefaultFile);
+  const avatar = new AvatarManager({
+    vinylPreviewUrl,
+    nowPlaying: config.avatarNowPlaying,
+    getClient: () => client,
+    getCurrentTrackId: () => {
+      const id = controller?.nowPlayingInfo?.track.id;
+      return id !== undefined && id.length > 0 ? id : null;
+    },
+  });
 
   const shutdown = (signal: string): void => {
     console.log(`\n[ts6dj] Получен ${signal}, останавливаюсь...`);
@@ -74,122 +78,6 @@ async function main(): Promise<void> {
     }
   };
 
-  /** Аватар бота = превью текущего трека (тестовая фича). */
-  let avatarRunning = false;
-  let avatarWanted: string | null = null;
-  let avatarHasWanted = false;
-  let avatarLastKnown = false;
-  let avatarLastId: string | null = null;
-  let avatarRevision = 0;
-  let avatarPreview: AvatarPreview | null = null;
-  let avatarPreviewVersion = 0;
-  const avatarWaiters: Array<() => void> = [];
-
-  const setPreview = (next: Omit<AvatarPreview, "version"> | null): void => {
-    avatarPreview =
-      next === null ? null : { ...next, version: ++avatarPreviewVersion };
-  };
-
-  const applyDefault = async (c: Client, reason: string): Promise<void> => {
-    const result = await applyDefaultAvatar(c);
-    if (result === null) {
-      const transport = await clearBotAvatar(c);
-      setPreview(null);
-      console.warn(
-        `[avatar] ${reason}; дефолтная аватарка недоступна — аватар очищен (${transport})`,
-      );
-      return;
-    }
-    setPreview({
-      trackId: null,
-      source: "default",
-      mode: null,
-      contentType: result.contentType,
-      bytes: result.bytes,
-      data: result.data,
-    });
-    console.log(
-      `[avatar] Аватар: стандартная (${reason}) · ${result.transport} · ${result.bytes} Б · md5 ${result.md5.slice(0, 8)}`,
-    );
-  };
-
-  const applyAvatar = async (c: Client, id: string | null): Promise<void> => {
-    if (id === null) {
-      await applyDefault(c, "трек не играет");
-      return;
-    }
-    if (!config.avatarNowPlaying) {
-      await applyDefault(c, "превью трека выключено");
-      return;
-    }
-    const mode = getVinylMode();
-    const result = await applyTrackAvatar(c, id, {
-      vinylPreviewUrl,
-      vinylMode: mode,
-    });
-    if (result === null) {
-      await applyDefault(c, `превью ${id} не найдено`);
-      return;
-    }
-    setPreview({
-      trackId: id,
-      source: result.source,
-      mode: result.source === "vinyl" ? mode : null,
-      contentType: result.contentType,
-      bytes: result.bytes,
-      data: result.data,
-    });
-    const modeSuffix = result.source === "vinyl" ? ` · mode ${mode}` : "";
-    console.log(
-      `[avatar] Аватар: ${id} · ${result.source}${modeSuffix} · ${result.transport} · ${result.bytes} Б · md5 ${result.md5.slice(0, 8)}`,
-    );
-  };
-
-  const requestAvatar = (id: string | null): Promise<void> =>
-    new Promise((resolve) => {
-      avatarWanted = id;
-      avatarHasWanted = true;
-      avatarWaiters.push(resolve);
-      if (avatarRunning) return;
-      avatarRunning = true;
-      void (async () => {
-        try {
-          while (avatarHasWanted) {
-            const target = avatarWanted;
-            avatarHasWanted = false;
-            if (avatarLastKnown && avatarLastId === target) continue;
-            const c = client;
-            if (c === null) continue;
-            const revision = avatarRevision;
-            try {
-              await applyAvatar(c, target);
-              if (revision === avatarRevision) {
-                avatarLastId = target;
-                avatarLastKnown = true;
-              }
-            } catch (error) {
-              console.warn(
-                "[avatar] Не удалось обновить аватар:",
-                error instanceof Error ? error.message : String(error),
-              );
-            }
-          }
-        } finally {
-          avatarRunning = false;
-          const waiters = avatarWaiters.splice(0);
-          for (const wake of waiters) wake();
-        }
-      })();
-    });
-
-  const changeAvatarMode = async (mode: VinylMode): Promise<void> => {
-    setVinylMode(mode);
-    avatarRevision++;
-    avatarLastKnown = false;
-    const id = controller?.nowPlayingInfo?.track.id;
-    if (id !== undefined && id.length > 0) await requestAvatar(id);
-  };
-
   // Админ-панель (включается, только если заданы ADMIN_USER и ADMIN_PASSWORD).
   if (config.adminEnabled) {
     const capture = new LogCapture({ maxLines: 2000, file: config.logFile });
@@ -202,8 +90,9 @@ async function main(): Promise<void> {
         isTsConnected: () => tsConnected,
         onRestart: () => shutdown("RESTART"),
         getAvatarMode: () => getVinylMode(),
-        setAvatarMode: changeAvatarMode,
-        getAvatarPreview: () => avatarPreview,
+        setAvatarMode: (mode) => avatar.changeMode(mode),
+        getAvatarPreview: () => avatar.getPreview(),
+        getAvatarStatus: () => avatar.getStatus(),
       });
     } catch (error) {
       console.error("[admin] Не удалось запустить панель:", (error as Error).message);
@@ -216,22 +105,22 @@ async function main(): Promise<void> {
     client = c;
     tsConnected = true;
     // После (пере)подключения применяем аватар заново: при первом коннекте
-    // очищаем возможный «хвост» от прошлого запуска, при реконнекте — вернём трек.
-    avatarLastKnown = false;
+    // ставим стандартную или возвращаем трек, при реконнекте — актуальный.
+    avatar.invalidate();
     const currentId = controller?.nowPlayingInfo?.track.id;
-    requestAvatar(currentId !== undefined && currentId.length > 0 ? currentId : null);
+    void avatar.request(currentId !== undefined && currentId.length > 0 ? currentId : null);
     if (controller === null) {
       controller = new MusicController(
         {
           onNowPlaying: (track, requestedBy) => {
             console.log(`[player] ▶ ${track.title} (запросил ${requestedBy})`);
             void setStatus(track.title);
-            requestAvatar(track.id);
+            void avatar.request(track.id);
           },
           onQueueEmpty: () => {
             console.log("[player] Очередь пуста, тишина.");
             void setStatus(null);
-            requestAvatar(null);
+            void avatar.request(null);
           },
           onTrackFailed: (reason) => {
             console.warn(`[player] Трек не удался: ${reason}`);

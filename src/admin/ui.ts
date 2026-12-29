@@ -73,6 +73,7 @@ th { color: var(--muted); font-weight: 500; font-size: 12px; }
 .avatar-side { display: flex; flex-direction: column; gap: 10px; min-width: 220px; }
 .avatar-side p { margin: 0; }
 .avatar-mode-label { display: flex; align-items: center; gap: 8px; color: var(--muted); }
+.avatar-error { color: var(--bad); min-height: 0; margin: 0; overflow-wrap: anywhere; }
 `;
 
 export const appHtml = `<!doctype html>
@@ -216,6 +217,7 @@ export const appHtml = `<!doctype html>
             </label>
             <p id="avatar-meta" class="muted"></p>
             <p id="avatar-status" class="muted"></p>
+            <p id="avatar-error" class="avatar-error"></p>
           </div>
         </div>
       </div>
@@ -247,6 +249,7 @@ export const appJs = `'use strict';
     players: [],
     testTasks: {},
     avatarBusy: false,
+    avatarNotice: null,
     timer: null
   };
   function $(id) { return document.getElementById(id); }
@@ -613,10 +616,23 @@ export const appJs = `'use strict';
     var modeSelect = $('avatar-mode');
     if (document.activeElement !== modeSelect && av.mode) modeSelect.value = av.mode;
     modeSelect.disabled = !av.vinylEnabled || state.avatarBusy;
-    if (!av.vinylEnabled) {
-      $('avatar-status').textContent = 'vinyl-preview не настроен';
-    } else if (av.nowPlayingEnabled === false) {
-      $('avatar-status').textContent = 'Превью трека выключено (AVATAR_NOW_PLAYING=false) — используется стандартная аватарка';
+    if (!state.avatarBusy && !state.avatarNotice) {
+      var statusText = '';
+      if (!av.vinylEnabled) {
+        statusText = 'vinyl-preview не настроен или отключён (VINYL_PREVIEW_URL / AVATAR_VINYL_ENABLED)';
+      } else if (av.nowPlayingEnabled === false) {
+        statusText = 'Превью трека выключено (AVATAR_NOW_PLAYING=false) — используется стандартная аватарка';
+      } else if (av.vinylStatus === 'ok') {
+        statusText = 'vinyl-preview доступен';
+      } else if (av.vinylStatus === 'unavailable') {
+        statusText = 'vinyl-preview недоступен — используется обычное превью трека';
+      } else {
+        statusText = 'vinyl-preview: статус ещё не проверен';
+      }
+      $('avatar-status').textContent = statusText;
+    }
+    if (!state.avatarBusy) {
+      $('avatar-error').textContent = state.avatarNotice || (av.lastError ? 'Последняя ошибка: ' + av.lastError : '');
     }
     var img = $('avatar-preview');
     var empty = $('avatar-empty');
@@ -645,18 +661,25 @@ export const appJs = `'use strict';
   $('avatar-mode').addEventListener('change', function () {
     var mode = $('avatar-mode').value;
     state.avatarBusy = true;
+    state.avatarNotice = null;
     $('avatar-mode').disabled = true;
     $('avatar-status').textContent = 'Применяю…';
+    $('avatar-error').textContent = '';
     api('POST', '/api/avatar/mode', { mode: mode }).then(function (res) {
       if (state.data && state.data.avatar) state.data.avatar.mode = res.mode;
-      $('avatar-status').textContent = 'Режим применён';
-      return refresh();
+      if (res.warning) state.avatarNotice = 'Режим сохранён, но: ' + res.warning;
+      return refresh().then(function () {
+        $('avatar-status').textContent = res.warning ? 'Режим сохранён' : 'Режим применён';
+      });
     }).catch(function (err) {
-      $('avatar-status').textContent = 'Ошибка: ' + err.message;
-      return refresh();
+      state.avatarNotice = 'Ошибка: ' + err.message;
+      return refresh().then(function () {
+        $('avatar-status').textContent = 'Режим не применён';
+      });
     }).finally(function () {
       state.avatarBusy = false;
       if (state.data && state.data.avatar) $('avatar-mode').disabled = !state.data.avatar.vinylEnabled;
+      if (state.avatarNotice) $('avatar-error').textContent = state.avatarNotice;
     });
   });
   $('cache-clear').addEventListener('click', function () {

@@ -7,6 +7,7 @@ import type { MusicController, PlayMode, SkipResult } from "../src/controller.js
 import type { QueuedTrack } from "../src/queue/queue.js";
 import type { TrackInfo } from "../src/audio/ytdlp.js";
 import type { AvatarPreview, VinylMode } from "../src/ts/avatar.js";
+import type { AvatarModeChangeResult, AvatarRuntimeStatus } from "../src/avatarManager.js";
 import { Auth } from "../src/admin/auth.js";
 import { LogCapture } from "../src/admin/logcapture.js";
 import { startAdminServer, type AdminServer } from "../src/admin/server.js";
@@ -161,10 +162,14 @@ interface TestContext {
   avatarMode: VinylMode;
   avatarPreview: AvatarPreview | null;
   avatarModeChanges: VinylMode[];
+  avatarStatus: AvatarRuntimeStatus;
+  avatarModeWarning: string | null;
 }
 
 async function startTestServer(overrides: Partial<Config> = {}): Promise<TestContext> {
   const capture = new LogCapture({ maxLines: 100 });
+  const config = baseConfig(overrides);
+  const vinylEnabled = config.vinylPreviewUrl !== undefined && config.avatarVinylEnabled;
   const ctx = {
     capture,
     controller: new FakeController() as unknown as MusicController | null,
@@ -172,9 +177,14 @@ async function startTestServer(overrides: Partial<Config> = {}): Promise<TestCon
     avatarMode: "stretch" as VinylMode,
     avatarPreview: null as AvatarPreview | null,
     avatarModeChanges: [] as VinylMode[],
+    avatarStatus: {
+      vinylStatus: vinylEnabled ? "unknown" : "disabled",
+      lastError: null,
+    } as AvatarRuntimeStatus,
+    avatarModeWarning: null as string | null,
   } as TestContext;
   ctx.admin = await startAdminServer({
-    config: baseConfig(overrides),
+    config,
     capture,
     getController: () => ctx.controller,
     isTsConnected: () => true,
@@ -182,14 +192,25 @@ async function startTestServer(overrides: Partial<Config> = {}): Promise<TestCon
       ctx.restarts++;
     },
     getAvatarMode: () => ctx.avatarMode,
-    setAvatarMode: async (mode) => {
+    setAvatarMode: async (mode): Promise<AvatarModeChangeResult> => {
       ctx.avatarMode = mode;
       ctx.avatarModeChanges.push(mode);
       if (ctx.avatarPreview !== null) {
-        ctx.avatarPreview = { ...ctx.avatarPreview, mode, version: ctx.avatarPreview.version + 1 };
+        ctx.avatarPreview = {
+          ...ctx.avatarPreview,
+          mode: ctx.avatarPreview.source === "vinyl" ? mode : ctx.avatarPreview.mode,
+          version: ctx.avatarPreview.version + 1,
+        };
       }
+      return {
+        mode,
+        regenerated: ctx.avatarPreview !== null,
+        source: ctx.avatarPreview?.source ?? null,
+        warning: ctx.avatarModeWarning,
+      };
     },
     getAvatarPreview: () => ctx.avatarPreview,
+    getAvatarStatus: () => ctx.avatarStatus,
   });
   ctx.port = ctx.admin.port;
   return ctx;
@@ -370,6 +391,8 @@ describe("админ-панель: API", () => {
       mode: "stretch",
       modes: ["crop", "contain", "ring", "stretch"],
       vinylEnabled: false,
+      vinylStatus: "disabled",
+      lastError: null,
       nowPlayingEnabled: true,
       preview: null,
     });
@@ -410,14 +433,73 @@ describe("админ-панель: API", () => {
     expect(bad.status).toBe(400);
     expect(ctx.avatarModeChanges).toEqual([]);
 
-    const changed = await post(ctx.port, "/api/avatar/mode", { mode: "ring" }, cookie);
-    expect(changed.status).toBe(200);
-    expect(changed.json).toEqual({ ok: true, mode: "ring" });
-    expect(ctx.avatarModeChanges).toEqual(["ring"]);
-    const updated = await request(ctx.port, "GET", "/api/state", { cookie });
-    expect(updated.json.avatar.mode).toBe("ring");
-    expect(updated.json.avatar.preview.mode).toBe("ring");
-    expect(updated.json.avatar.preview.version).toBe(2);
+    const disabled = await post(ctx.port, "/api/avatar/mode", { mode: "ring" }, cookie);
+    expect(disabled.status).toBe(409);
+    expect(disabled.json.error).toContain("vinyl-preview");
+    expect(ctx.avatarModeChanges).toEqual([]);
+  });
+
+  it("аватарка: смена режима с vinyl-preview, статус и предупреждение", async () => {
+    const vinylCtx = await startTestServer({ vinylPreviewUrl: "http://vinyl-preview:8000" });
+    try {
+      const vinylCookie = await login(vinylCtx.port);
+      const initial = await request(vinylCtx.port, "GET", "/api/state", { cookie: vinylCookie });
+      expect(initial.json.avatar.vinylEnabled).toBe(true);
+      expect(initial.json.avatar.vinylStatus).toBe("unknown");
+      expect(initial.json.avatar.lastError).toBeNull();
+
+      const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 5, 6]);
+      vinylCtx.avatarPreview = {
+        trackId: "cur",
+        source: "vinyl",
+        mode: "stretch",
+        contentType: "image/png",
+        bytes: png.byteLength,
+        data: png,
+        version: 1,
+      };
+      const changed = await post(vinylCtx.port, "/api/avatar/mode", { mode: "ring" }, vinylCookie);
+      expect(changed.status).toBe(200);
+      expect(changed.json).toEqual({
+        ok: true,
+        mode: "ring",
+        regenerated: true,
+        source: "vinyl",
+        warning: null,
+      });
+      const updated = await request(vinylCtx.port, "GET", "/api/state", { cookie: vinylCookie });
+      expect(updated.json.avatar.mode).toBe("ring");
+      expect(updated.json.avatar.preview.mode).toBe("ring");
+      expect(updated.json.avatar.preview.version).toBe(2);
+
+      vinylCtx.avatarStatus = { vinylStatus: "unavailable", lastError: "vinyl-preview ответил 503" };
+      vinylCtx.avatarModeWarning = "vinyl-preview ответил 503; использовано обычное превью трека";
+      vinylCtx.avatarPreview = {
+        trackId: "cur",
+        source: "thumbnail",
+        mode: null,
+        contentType: "image/jpeg",
+        bytes: 4,
+        data: new Uint8Array([0xff, 0xd8, 0xff, 1]),
+        version: 2,
+      };
+      const fallback = await post(vinylCtx.port, "/api/avatar/mode", { mode: "crop" }, vinylCookie);
+      expect(fallback.status).toBe(200);
+      expect(fallback.json).toEqual({
+        ok: true,
+        mode: "crop",
+        regenerated: true,
+        source: "thumbnail",
+        warning: "vinyl-preview ответил 503; использовано обычное превью трека",
+      });
+      const after = await request(vinylCtx.port, "GET", "/api/state", { cookie: vinylCookie });
+      expect(after.json.avatar.vinylStatus).toBe("unavailable");
+      expect(after.json.avatar.lastError).toBe("vinyl-preview ответил 503");
+      expect(after.json.avatar.preview.mode).toBeNull();
+      expect(after.json.avatar.preview.version).toBe(3);
+    } finally {
+      await vinylCtx.admin.close();
+    }
   });
 
   it("очередь: добавление, перемещение, удаление, очистка", async () => {

@@ -23,7 +23,8 @@ Architecture, code structure and key decisions are described in [CONTEXT.MD](CON
 - ⏭ Next-track preloading — no silence between songs
 - 💤 Auto-pause when nobody is in the channel
 - ♻️ Auto-reconnect with anti-flood handling, survives server restarts
-- 🖥 Lightweight web admin panel: queue, logs, YouTube config pool, status
+- 🖼 Bot avatar — preview of the current track (optionally on a vinyl record)
+- 🖥 Lightweight web admin panel: queue, logs, YouTube config pool, status, avatar
 - 🐳 Single container, bot identity is preserved in a volume
 
 ## Quick start (Docker)
@@ -121,6 +122,30 @@ transition is seamless. Recent tracks are not repeated (history `RADIO_HISTORY`,
 default 30). Additions are announced in the channel ("📻 Radio added N tracks…");
 disable with `!radio off` or `RADIO_ENABLED=0`.
 
+## Bot avatar
+
+The bot uses the current track preview as its avatar; while idle, after `!stop`
+and when `AVATAR_NOW_PLAYING=0`, it uses the default image
+`assets/avatar-default.png`.
+
+- The preview is downloaded from i.ytimg.com (`mqdefault.jpg`, fallback
+  `hqdefault.jpg`).
+- If `VINYL_PREVIEW_URL` is set (in docker compose — `http://vinyl-preview:8000`),
+  the image is sent to the `vinyl-preview` sidecar, which renders it on a vinyl
+  record (320×320 PNG). The mode is selected in the admin panel (Status tab, Avatar
+  card): stretch, crop, contain, ring; the choice is stored in
+  `data/avatar-state.json` and survives restarts.
+- If the sidecar is unavailable or returns an error, the plain track preview is
+  used; the sidecar status and the last error are shown in the admin panel.
+- On any failure (no preview, TeamSpeak upload error) the bot falls back to the
+  default avatar; if even that is unavailable, the avatar is cleared.
+- `AVATAR_DEFAULT_FILE` is a ready-made PNG/JPEG exactly 320×320, at most 200 KB
+  (no automatic resizing); an unsuitable file is ignored with a warning and the
+  built-in image is used.
+
+Variables: `VINYL_PREVIEW_URL`, `AVATAR_VINYL_ENABLED`, `AVATAR_VINYL_MODE`,
+`AVATAR_NOW_PLAYING`, `AVATAR_DEFAULT_FILE` (see `.env.example`).
+
 ## If YouTube responds with "Sign in to confirm you're not a bot"
 
 YouTube often blocks anonymous downloads from server IPs. Two components are needed:
@@ -207,8 +232,9 @@ Sections:
   candidates, reorder priorities, reset breaker, test run a candidate. Changes
   are saved to `data/admin-state.json` and survive restarts.
 - **Status** — TS connection, uptime, track cache (size/limit), yt-dlp workers,
-  cookies/PO provider; cache cleanup and bot restart (Docker brings the container
-  back thanks to `restart: unless-stopped`).
+  cookies/PO provider; the Avatar card (vinyl mode, preview, `vinyl-preview`
+  status and last error); cache cleanup and bot restart (Docker brings the
+  container back thanks to `restart: unless-stopped`).
 - **Video thumbnails** — previews in search, queue and header (now playing).
   Images are fetched server-side via `GET /api/thumb/<id>` (auth required) from
   i.ytimg.com and cached in memory, so the client browser does not need YouTube
@@ -241,7 +267,9 @@ npm run typecheck # tsc --noEmit
 
 Sources are in `src/`: TS connection (`ts/`), chat commands (`ts/chat.ts`),
 audio pipeline (`audio/`: yt-dlp → ffmpeg → Opus), queue (`queue/`),
-admin panel (`admin/`).
+admin panel (`admin/`). The vinyl avatar sidecar lives in
+`services/vinyl-preview/` (Python/Pillow, HTTP API only: `GET /healthz` and
+`POST /api/vinyl?mode=...`).
 
 ## License
 

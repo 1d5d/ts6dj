@@ -20,6 +20,8 @@ export const AVATAR_MAX_BYTES = 200_000;
 const THUMB_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const THUMB_TIMEOUT_MS = 5_000;
 const VINYL_TIMEOUT_MS = 5_000;
+const SHRINK_TIMEOUT_MS = 10_000;
+const AVATAR_DIMENSION = 320;
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
 
 /** Встроенная дефолтная аватарка (assets/avatar-default.png в корне проекта/образа). */
@@ -46,6 +48,8 @@ export interface AvatarApplyResult {
   readonly bytes: number;
   readonly contentType: AvatarContentType;
   readonly data: Uint8Array;
+  /** Причина отката с vinyl-preview на обычное превью (если он был). */
+  readonly vinylError?: string;
 }
 
 /** Последний сгенерированный аватар — для превью в админ-панели. */
@@ -139,10 +143,58 @@ function imageContentType(data: Uint8Array): AvatarContentType | null {
   return null;
 }
 
+/** Размеры PNG/JPEG по заголовкам (без декодирования). */
+function imageDimensions(data: Uint8Array): { width: number; height: number } | null {
+  if (isPng(data)) {
+    if (data.byteLength < 24) return null;
+    const isIhdr =
+      data[12] === 0x49 &&
+      data[13] === 0x48 &&
+      data[14] === 0x44 &&
+      data[15] === 0x52;
+    if (!isIhdr) return null;
+    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    return { width: view.getUint32(16), height: view.getUint32(20) };
+  }
+  if (isJpeg(data)) {
+    let offset = 2;
+    while (offset + 3 < data.byteLength) {
+      if (data[offset] !== 0xff) {
+        offset++;
+        continue;
+      }
+      while (offset < data.byteLength && data[offset] === 0xff) offset++;
+      if (offset >= data.byteLength) return null;
+      const marker = data[offset++] ?? 0;
+      if (marker === 0xd8 || marker === 0xd9 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+        continue;
+      }
+      if (marker === 0xda) return null;
+      if (offset + 2 > data.byteLength) return null;
+      const length = ((data[offset] ?? 0) << 8) | (data[offset + 1] ?? 0);
+      if (length < 2 || offset + length > data.byteLength) return null;
+      const isSof =
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf);
+      if (isSof) {
+        if (length < 7) return null;
+        const height = ((data[offset + 3] ?? 0) << 8) | (data[offset + 4] ?? 0);
+        const width = ((data[offset + 5] ?? 0) << 8) | (data[offset + 6] ?? 0);
+        return width > 0 && height > 0 ? { width, height } : null;
+      }
+      offset += length;
+    }
+  }
+  return null;
+}
+
 /**
  * Загружает дефолтную аватарку: пользовательский файл (если задан), иначе
- * встроенный assets/avatar-default.png. При ошибке пользовательского файла
- * откатывается на встроенный; при ошибке встроенного — аватар будет очищаться.
+ * встроенный assets/avatar-default.png. Файл должен быть готовым PNG/JPEG
+ * 320×320 не больше AVATAR_MAX_BYTES (без авто-ресайза); неподходящий файл
+ * пропускается с предупреждением, после чего используется встроенный.
  */
 export function configureDefaultAvatar(filePath: string | undefined): void {
   defaultAvatar = null;
@@ -155,12 +207,22 @@ export function configureDefaultAvatar(filePath: string | undefined): void {
       const data = new Uint8Array(readFileSync(candidate));
       const contentType = imageContentType(data);
       if (contentType === null) {
-        console.warn(`[avatar] ${candidate} не PNG/JPEG, пропускаю`);
+        console.warn(
+          `[avatar] ${candidate} не PNG/JPEG (нужен готовый файл), пропускаю`,
+        );
         continue;
       }
       if (data.byteLength === 0 || data.byteLength > AVATAR_MAX_BYTES) {
         console.warn(
           `[avatar] ${candidate} весит ${data.byteLength} Б (лимит ${AVATAR_MAX_BYTES} Б), пропускаю`,
+        );
+        continue;
+      }
+      const size = imageDimensions(data);
+      if (size === null || size.width !== AVATAR_DIMENSION || size.height !== AVATAR_DIMENSION) {
+        const shown = size === null ? "неизвестно" : `${size.width}×${size.height}`;
+        console.warn(
+          `[avatar] ${candidate} должен быть ${AVATAR_DIMENSION}×${AVATAR_DIMENSION} (сейчас ${shown}), пропускаю`,
         );
         continue;
       }
@@ -221,7 +283,7 @@ function shrinkPng(data: Uint8Array): Promise<Uint8Array | null> {
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
       finish(null);
-    }, VINYL_TIMEOUT_MS);
+    }, SHRINK_TIMEOUT_MS);
 
     child.stdout.on("data", (chunk: Buffer) => {
       total += chunk.byteLength;
@@ -271,6 +333,10 @@ async function fetchThumbnail(id: string): Promise<Uint8Array | null> {
       if (!contentType.startsWith("image/")) continue;
       const data = new Uint8Array(await response.arrayBuffer());
       if (data.byteLength === 0 || data.byteLength > AVATAR_MAX_BYTES) continue;
+      if (imageContentType(data) === null) {
+        console.warn(`[avatar] Превью ${id}/${file} не похоже на JPEG/PNG, пропускаю`);
+        continue;
+      }
       return data;
     } catch {
       // Пробуем следующий размер; при неудаче всех — null.
@@ -281,50 +347,56 @@ async function fetchThumbnail(id: string): Promise<Uint8Array | null> {
   return null;
 }
 
+interface VinylRenderResult {
+  readonly data: Uint8Array | null;
+  readonly error: string | null;
+}
+
 /** Отправляет превью в vinyl-preview и возвращает PNG с пластинкой в выбранном режиме. */
 async function renderVinyl(
   baseUrl: string,
   thumbnail: Uint8Array,
   mode: VinylMode,
-): Promise<Uint8Array | null> {
+): Promise<VinylRenderResult> {
   const url = `${baseUrl.replace(/\/+$/, "")}/api/vinyl?mode=${encodeURIComponent(mode)}`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), VINYL_TIMEOUT_MS);
   try {
     const response = await fetch(url, {
       method: "POST",
-      headers: { "Content-Type": "image/jpeg" },
+      headers: { "Content-Type": imageContentType(thumbnail) ?? "image/jpeg" },
       body: thumbnail,
       signal: controller.signal,
     });
     if (!response.ok) {
-      console.warn(`[avatar] vinyl-preview ответил ${response.status}, использую обычное превью`);
-      return null;
+      const error = `vinyl-preview ответил ${response.status}`;
+      console.warn(`[avatar] ${error}, использую обычное превью`);
+      return { data: null, error };
     }
     const contentType = (response.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
     if (contentType !== "image/png") {
-      console.warn(`[avatar] vinyl-preview вернул не PNG (${contentType || "без типа"}), использую обычное превью`);
-      return null;
+      const error = `vinyl-preview вернул не PNG (${contentType || "без типа"})`;
+      console.warn(`[avatar] ${error}, использую обычное превью`);
+      return { data: null, error };
     }
     const data = new Uint8Array(await response.arrayBuffer());
     if (!isPng(data)) {
-      console.warn("[avatar] vinyl-preview вернул повреждённый PNG, использую обычное превью");
-      return null;
+      const error = "vinyl-preview вернул повреждённый PNG";
+      console.warn(`[avatar] ${error}, использую обычное превью`);
+      return { data: null, error };
     }
-    if (data.byteLength <= AVATAR_MAX_BYTES) return data;
+    if (data.byteLength <= AVATAR_MAX_BYTES) return { data, error: null };
     const shrunk = await shrinkPng(data);
     if (shrunk === null) {
-      console.warn(
-        `[avatar] PNG с пластинкой ${data.byteLength} Б не влез в лимит ${AVATAR_MAX_BYTES} Б, использую обычное превью`,
-      );
+      const error = `PNG с пластинкой ${data.byteLength} Б не влез в лимит ${AVATAR_MAX_BYTES} Б`;
+      console.warn(`[avatar] ${error}, использую обычное превью`);
+      return { data: null, error };
     }
-    return shrunk;
+    return { data: shrunk, error: null };
   } catch (error) {
-    console.warn(
-      "[avatar] vinyl-preview недоступен, использую обычное превью:",
-      error instanceof Error ? error.message : String(error),
-    );
-    return null;
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn("[avatar] vinyl-preview недоступен, использую обычное превью:", message);
+    return { data: null, error: `vinyl-preview недоступен: ${message}` };
   } finally {
     clearTimeout(timer);
   }
@@ -374,20 +446,31 @@ export async function applyTrackAvatar(
 
   let data = thumbnail;
   let source: AvatarSource = "thumbnail";
-  let contentType: "image/png" | "image/jpeg" = "image/jpeg";
+  let contentType: AvatarContentType = "image/jpeg";
+  let vinylError: string | undefined;
   const vinylUrl = options.vinylPreviewUrl;
   if (vinylUrl !== undefined && vinylUrl.length > 0) {
     const mode = options.vinylMode ?? DEFAULT_VINYL_MODE;
     const rendered = await renderVinyl(vinylUrl, thumbnail, mode);
-    if (rendered !== null) {
-      data = rendered;
+    if (rendered.data !== null) {
+      data = rendered.data;
       source = "vinyl";
       contentType = "image/png";
+    } else if (rendered.error !== null) {
+      vinylError = rendered.error;
     }
   }
 
   const { transport, md5 } = await uploadAvatarBytes(client, data);
-  return { transport, source, md5, bytes: data.byteLength, contentType, data };
+  return {
+    transport,
+    source,
+    md5,
+    bytes: data.byteLength,
+    contentType,
+    data,
+    ...(vinylError !== undefined ? { vinylError } : {}),
+  };
 }
 
 /** Удаляет аватар бота. */

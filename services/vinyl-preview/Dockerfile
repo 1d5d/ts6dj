@@ -13,7 +13,6 @@ RUN pip install --no-cache-dir -r requirements.txt
 RUN useradd --create-home --uid 10001 vinyl
 COPY --chown=vinyl:vinyl app.py ./
 COPY --chown=vinyl:vinyl vinyl_preview ./vinyl_preview
-COPY --chown=vinyl:vinyl static ./static
 
 USER vinyl
 EXPOSE 8000

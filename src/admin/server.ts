@@ -26,6 +26,7 @@ import {
   type AvatarPreview,
   type VinylMode,
 } from "../ts/avatar.js";
+import type { AvatarModeChangeResult, AvatarRuntimeStatus } from "../avatarManager.js";
 import { Auth } from "./auth.js";
 import type { LogCapture, LogLine } from "./logcapture.js";
 import { appCss, appHtml, appJs } from "./ui.js";
@@ -45,8 +46,9 @@ export interface AdminDeps {
   readonly isTsConnected: () => boolean;
   readonly onRestart: () => void;
   readonly getAvatarMode: () => VinylMode;
-  readonly setAvatarMode: (mode: VinylMode) => Promise<void>;
+  readonly setAvatarMode: (mode: VinylMode) => Promise<AvatarModeChangeResult>;
   readonly getAvatarPreview: () => AvatarPreview | null;
+  readonly getAvatarStatus: () => AvatarRuntimeStatus;
 }
 
 export interface AdminServer {
@@ -270,6 +272,7 @@ async function handleState(deps: AdminDeps, res: ServerResponse): Promise<void> 
   const controller = deps.getController();
   const info = controller?.nowPlayingInfo ?? null;
   const avatarPreview = deps.getAvatarPreview();
+  const avatarStatus = deps.getAvatarStatus();
   let cache: { files: number; bytes: number; maxBytes: number } | null = null;
   if (controller !== null) {
     try {
@@ -319,6 +322,8 @@ async function handleState(deps: AdminDeps, res: ServerResponse): Promise<void> 
       mode: deps.getAvatarMode(),
       modes: [...VINYL_MODES],
       vinylEnabled: config.vinylPreviewUrl !== undefined && config.avatarVinylEnabled,
+      vinylStatus: avatarStatus.vinylStatus,
+      lastError: avatarStatus.lastError,
       nowPlayingEnabled: config.avatarNowPlaying,
       preview:
         avatarPreview === null
@@ -478,12 +483,26 @@ async function handleAvatarMode(deps: AdminDeps, req: IncomingMessage, res: Serv
   if (!isVinylMode(mode)) {
     return sendError(res, 400, `неизвестный режим; доступны: ${VINYL_MODES.join(", ")}`);
   }
+  if (deps.config.vinylPreviewUrl === undefined || !deps.config.avatarVinylEnabled) {
+    return sendError(
+      res,
+      409,
+      "vinyl-preview не настроен или отключён (VINYL_PREVIEW_URL / AVATAR_VINYL_ENABLED)",
+    );
+  }
+  let result: AvatarModeChangeResult;
   try {
-    await deps.setAvatarMode(mode);
+    result = await deps.setAvatarMode(mode);
   } catch (error) {
     return sendError(res, 502, error instanceof Error ? error.message : "не удалось применить режим");
   }
-  sendJson(res, 200, { ok: true, mode: deps.getAvatarMode() });
+  sendJson(res, 200, {
+    ok: true,
+    mode: result.mode,
+    regenerated: result.regenerated,
+    source: result.source,
+    warning: result.warning,
+  });
 }
 
 function handleAvatarPreview(deps: AdminDeps, res: ServerResponse): void {

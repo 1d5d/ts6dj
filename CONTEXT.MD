@@ -42,9 +42,11 @@ src/
 ├── index.ts             # вход: конфиг, prewarm yt-dlp, подключение, события
 ├── config.ts            # загрузка и валидация переменных окружения
 ├── controller.ts        # очередь + проигрыватель + предзагрузка + радио
+├── avatarManager.ts     # оркестрация аватарки: цель, дедупликация, фолбэки, статус
 ├── ts/
 │   ├── connection.ts    # identity, подключение, reconnect, anti-flood
 │   ├── avatar.ts        # аватар бота: превью трека / пластинка vinyl-preview
+│   ├── avatarModes.ts   # список режимов пластинки (общий для config и avatar)
 │   └── chat.ts          # парсер команд, ответы в чат/личку
 ├── audio/
 │   ├── ytdlp.ts         # пул конфигураций YouTube, воркеры, breaker, кэш
@@ -62,7 +64,7 @@ src/
 │   └── ui.ts            # фронтенд одним inline-HTML/CSS/JS (vanilla, RU)
 └── i18n/ru.ts           # все тексты ответов
 ytdlp_worker.py          # тёплый Python-воркер: yt_dlp.main() in-process (JSON-lines)
-services/vinyl-preview/  # sidecar-рендер превью на виниловой пластинке (Python/Pillow)
+services/vinyl-preview/  # API-only sidecar: превью → PNG-пластинка (Python/Pillow)
 tests/                   # vitest: unit + интеграция с ffmpeg
 Dockerfile               # multi-stage сборка, non-root пользователь bot
 docker-compose.yml       # ts6dj + bgutil-provider + vinyl-preview, volumes, security_opt/cap_drop
@@ -145,7 +147,8 @@ n-challenge с ~3–4 с до ~0.5 с на слабом CPU. Кэш лежит �
   `ADMIN_TLS_CERT`+`ADMIN_TLS_KEY`), статика инлайном в `src/admin/ui.ts` (в Docker
   копируется только `dist/`). API: состояние, очередь (add/search/remove/move/clear),
   плеер (pause/resume/skip/stop/volume/radio), логи (буфер + SSE), пул конфигураций
-  (toggle/order/reset/test), аватарка (режим + превью), очистка кэша, перезапуск.
+  (toggle/order/reset/test), аватарка (режим, превью, статус sidecar), очистка кэша,
+  перезапуск.
 - Авторизация: форма входа → сессия в памяти (cookie `HttpOnly; SameSite=Strict`,
   `Secure` при HTTPS, TTL 12 ч), сравнение пароля timing-safe, 5 неудачных попыток
   с IP → блок 5 минут. CSRF: заголовок `X-Requested-With: ts6dj-admin` + сверка
@@ -169,18 +172,44 @@ n-challenge с ~3–4 с до ~0.5 с на слабом CPU. Кэш лежит �
   превью в поиске, очереди и шапке; при ошибке `img` скрывается. Клиенту доступ
   к YouTube не нужен, CSP не расширяется (same-origin).
 - Аватарка: карточка на вкладке «Статус» — select режима vinyl-preview
-  (`stretch`/`crop`/`contain`/`ring`, по умолчанию `stretch`) и превью последнего
-  сгенерированного изображения. `POST /api/avatar/mode` сохраняет режим в
-  `data/avatar-state.json`, перегенерирует аватар текущего трека и ждёт результат;
-  `GET /api/avatar/preview` отдаёт PNG/JPEG (auth, `no-store`). Смена режима
-  инвалидирует `avatarLastKnown` по revision, чтобы старая генерация не считалась
-  актуальной; при ошибке vinyl-preview превью показывает обычное превью трека.
+  (`stretch`/`crop`/`contain`/`ring`, по умолчанию `stretch`), превью последнего
+  сгенерированного изображения, статус доступности sidecar и последняя ошибка.
+  `POST /api/avatar/mode` сохраняет режим в `data/avatar-state.json`, перегенерирует
+  аватар текущего трека и возвращает `{regenerated, source, warning}` (при
+  отключённом sidecar — 409); `GET /api/avatar/preview` отдаёт PNG/JPEG (auth,
+  `no-store`).
 - Правки контроллера для панели: `Queue.moveAt`/`moveInQueue`, `cacheStats`,
   `clearCache` (файл текущего трека сохраняется), полный `nowPlayingInfo` с `id`/
   `webpageUrl`, `positionSec`. `stopAll()` и `skip()` сбрасывают `loading` и
   инкрементируют `epoch`, чтобы отменить подвисшие старты.
 - Мок-тесты `chat`/`controller` мокают `../src/audio/ytdlp.js`: при добавлении
   экспортов в `ytdlp.ts` обновляйте моки, если они импортируются в тестируемых модулях.
+
+### Аватарка бота
+
+- `AvatarManager` (`src/avatarManager.ts`) ведёт жизненный цикл аватарки: цель —
+  `trackId` текущего трека либо стандартная аватарка (простой, пустая очередь,
+  `stop`, `AVATAR_NOW_PLAYING=false`); повторные запросы к той же цели не
+  перезагружают картинку. `revision` инвалидирует устаревшие результаты при
+  реконнекте (`invalidate()`), смене режима и новых запросах.
+- `src/ts/avatar.ts` скачивает превью `i.ytimg.com` (`mqdefault.jpg` → `hqdefault.jpg`)
+  с проверкой сигнатуры JPEG/PNG, при заданном `VINYL_PREVIEW_URL` отправляет его в
+  sidecar `POST /api/vinyl?mode=...`, при необходимости сжимает PNG > 200 КБ через
+  ffmpeg до 256×256, загружает в TeamSpeak через S3 или classic. При ошибке
+  sidecar используется обычное превью трека, причина попадает в `lastError` и
+  `vinylStatus=unavailable`.
+- Любой сбой обновления (нет превью, битые байты, ошибка загрузки/сети) откатывает
+  аватар на стандартную картинку; если недоступна и она — аватар очищается, а
+  превью в админке сбрасывается, чтобы не оставалось устаревшим.
+- Стандартная аватарка: `AVATAR_DEFAULT_FILE` (готовый PNG/JPEG ровно 320×320,
+  ≤ 200 КБ; неподходящий файл → предупреждение и встроенная
+  `assets/avatar-default.png`; авто-ресайза нет). Лимит 200 000 Б соответствует
+  `i_client_max_avatar_filesize`.
+- Sidecar `services/vinyl-preview/` — минимальный API-only сервис (только
+  `GET /healthz` и `POST /api/vinyl?mode=...`, без веб-UI и загрузки по URL),
+  часть проекта под AGPL-3.0-only. Зависимости запинены (`Pillow`, `numpy`);
+  запускается во внутренней сети compose с `read_only`, `cap_drop: ALL`,
+  `no-new-privileges`. Смоук-тесты API — `services/vinyl-preview/tests/test_server.py`.
 
 ### Безопасность и публикация
 
@@ -225,8 +254,9 @@ n-challenge с ~3–4 с до ~0.5 с на слабом CPU. Кэш лежит �
   `AVATAR_NOW_PLAYING` (по умолчанию `true`; `false` — всегда дефолтная),
   `AVATAR_VINYL_ENABLED` (`true` — использовать vinyl-preview при заданном URL),
   `AVATAR_VINYL_MODE` (начальный режим, если в `avatar-state.json` ещё не выбран),
-  `AVATAR_DEFAULT_FILE` (свой файл дефолтной аватарки, PNG/JPEG до 200 КБ; пусто —
-  встроенная `assets/avatar-default.png`);
+  `AVATAR_DEFAULT_FILE` (свой готовый файл дефолтной аватарки: PNG/JPEG ровно
+  320×320 до 200 КБ, без авто-ресайза; пусто — встроенная
+  `assets/avatar-default.png`);
 - админ-панель: `ADMIN_USER`, `ADMIN_PASSWORD` (оба обязательны для включения),
   `ADMIN_BIND` (`127.0.0.1`), `ADMIN_PORT` (`8080`), `ADMIN_PUBLISH`
   (`127.0.0.1:8080`, только compose), `ADMIN_TLS_CERT`/`ADMIN_TLS_KEY`
@@ -238,7 +268,7 @@ n-challenge с ~3–4 с до ~0.5 с на слабом CPU. Кэш лежит �
 ```bash
 npm ci
 npm run typecheck
-npm test            # 107 тестов: парсинг, очередь, кэш, чат, контроллер, ffmpeg, админ-панель, аватар
+npm test            # 123 теста: парсинг, очередь, кэш, чат, контроллер, ffmpeg, админ-панель, аватар
 npm run build
 npm run dev         # tsx + .env
 ```

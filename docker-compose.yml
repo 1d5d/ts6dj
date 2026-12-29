@@ -20,7 +20,7 @@ services:
       # с HTTPS или за reverse-proxy).
       - "${ADMIN_PUBLISH:-127.0.0.1:8080}:${ADMIN_PORT:-8080}"
     volumes:
-      # Здесь живёт identity бота, кэш треков, admin-state.json и bot.log
+      # Здесь живёт identity бота, кэш треков, admin-state.json, avatar-state.json и bot.log
       # (не теряйте identity — иначе бот станет «новым» клиентом)
       - ts6dj-data:/app/data
       # Кэш yt-dlp (JS плееры, решатели) — не перекачивать после рестарта
@@ -41,7 +41,7 @@ services:
       # Генератор аватарки-пластинки (внутренняя сеть Docker, порт наружу не открыт)
       - VINYL_PREVIEW_URL=${VINYL_PREVIEW_URL:-http://vinyl-preview:8000}
 
-  # Рендер превью трека на виниловой пластинке (режим stretch) для аватарки бота.
+  # Рендер превью трека на виниловой пластинке (режим выбирается в админке).
   vinyl-preview:
     build: ./services/vinyl-preview
     image: vinyl-preview:latest

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { crc32, deflateSync } from "node:zlib";
 import type { Client } from "@honeybbq/teamspeak/client";
 
 const mocks = vi.hoisted(() => ({
@@ -35,8 +36,14 @@ import {
 const fakeClient = (extensions: string[] = []): Client =>
   ({ serverCapabilities: { extensions } }) as unknown as Client;
 
-const imageResponse = (bytes: Uint8Array, status = 200) =>
-  new Response(bytes, { status, headers: { "Content-Type": "image/jpeg" } });
+const jpeg = (tag: number): Uint8Array =>
+  new Uint8Array([0xff, 0xd8, 0xff, 0xe0, tag, tag + 1]);
+
+const imageResponse = (
+  bytes: Uint8Array,
+  status = 200,
+  contentType = "image/jpeg",
+) => new Response(bytes, { status, headers: { "Content-Type": contentType } });
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -51,9 +58,89 @@ afterEach(() => {
 
 const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
 
+function pngChunk(type: string, data: Buffer): Buffer {
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(data.length);
+  const tag = Buffer.from(type, "ascii");
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(Buffer.concat([tag, data])) >>> 0);
+  return Buffer.concat([length, tag, data, crc]);
+}
+
+/** Валидный заголовок PNG с заданными размерами (для проверки дефолтной аватарки). */
+function pngHeader(width: number, height: number): Uint8Array {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  return new Uint8Array(
+    Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      pngChunk("IHDR", ihdr),
+      pngChunk("IEND", Buffer.alloc(0)),
+    ]),
+  );
+}
+
+/** Минимальный JPEG-заголовок с SOF0 (без сжатых данных) для проверки размеров. */
+function jpegHeader(width: number, height: number): Uint8Array {
+  const app0 = Buffer.alloc(16);
+  app0.writeUInt16BE(16, 0);
+  const sof = Buffer.alloc(17);
+  sof.writeUInt16BE(17, 0);
+  sof[2] = 8;
+  sof.writeUInt16BE(height, 3);
+  sof.writeUInt16BE(width, 5);
+  return new Uint8Array(
+    Buffer.concat([
+      Buffer.from([0xff, 0xd8, 0xff, 0xe0]),
+      app0,
+      Buffer.from([0xff, 0xc0]),
+      sof,
+      Buffer.from([0xff, 0xd9]),
+    ]),
+  );
+}
+
+/** Настоящий PNG 320×320 с шумом: весит больше лимита, после сжатия ffmpeg — меньше. */
+function noisyPng(size: number, amp: number, seed: number): Uint8Array {
+  let state = seed >>> 0;
+  const rnd = (): number => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state;
+  };
+  const stride = size * 4 + 1;
+  const raw = Buffer.alloc(stride * size);
+  for (let y = 0; y < size; y++) {
+    const row = y * stride;
+    for (let x = 0; x < size; x++) {
+      const offset = row + 1 + x * 4;
+      for (let channel = 0; channel < 3; channel++) {
+        raw[offset + channel] = 128 + (rnd() % (2 * amp + 1)) - amp;
+      }
+      raw[offset + 3] = 255;
+    }
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(size, 0);
+  ihdr.writeUInt32BE(size, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  return new Uint8Array(
+    Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      pngChunk("IHDR", ihdr),
+      pngChunk("IDAT", deflateSync(raw, { level: 6 })),
+      pngChunk("IEND", Buffer.alloc(0)),
+    ]),
+  );
+}
+
 describe("аватар из превью трека", () => {
   it("использует S3, если сервер объявляет расширение s3", async () => {
-    const fetchMock = vi.fn(async () => imageResponse(new Uint8Array([1, 2, 3])));
+    const thumb = jpeg(1);
+    const fetchMock = vi.fn(async () => imageResponse(thumb));
     vi.stubGlobal("fetch", fetchMock);
     mocks.uploadS3Avatar.mockResolvedValue("deadbeef");
     const client = fakeClient(["s3"]);
@@ -63,20 +150,21 @@ describe("аватар из превью трека", () => {
       transport: "s3",
       source: "thumbnail",
       md5: "deadbeef",
-      bytes: 3,
+      bytes: thumb.byteLength,
       contentType: "image/jpeg",
-      data: new Uint8Array([1, 2, 3]),
+      data: thumb,
     });
     expect(fetchMock).toHaveBeenCalledWith(
       "https://i.ytimg.com/vi/abcdefghijk/mqdefault.jpg",
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
-    expect(mocks.uploadS3Avatar).toHaveBeenCalledWith(client, new Uint8Array([1, 2, 3]));
+    expect(mocks.uploadS3Avatar).toHaveBeenCalledWith(client, thumb);
     expect(mocks.uploadAvatar).not.toHaveBeenCalled();
   });
 
   it("использует classic без S3 и падает на classic при ошибке S3", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => imageResponse(new Uint8Array([9]))));
+    const thumb = jpeg(2);
+    vi.stubGlobal("fetch", vi.fn(async () => imageResponse(thumb)));
     mocks.uploadAvatar.mockResolvedValue("classic-md5");
 
     const classic = await applyTrackAvatar(fakeClient([]), "abcdefghijk");
@@ -84,7 +172,7 @@ describe("аватар из превью трека", () => {
       transport: "classic",
       source: "thumbnail",
       md5: "classic-md5",
-      bytes: 1,
+      bytes: thumb.byteLength,
       contentType: "image/jpeg",
     });
 
@@ -95,25 +183,26 @@ describe("аватар из превью трека", () => {
       transport: "classic",
       source: "thumbnail",
       md5: "fallback-md5",
-      bytes: 1,
+      bytes: thumb.byteLength,
     });
   });
 
   it("переходит на hqdefault, если mqdefault недоступен, и отклоняет плохой id", async () => {
     const calls: string[] = [];
+    const hqThumb = jpeg(7);
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: string | URL | Request) => {
         const url = String(input);
         calls.push(url);
         if (url.endsWith("/mqdefault.jpg")) return new Response("no", { status: 404 });
-        return imageResponse(new Uint8Array([7, 7]));
+        return imageResponse(hqThumb);
       }),
     );
     mocks.uploadAvatar.mockResolvedValue("md5");
 
     const result = await applyTrackAvatar(fakeClient([]), "abcdefghij3");
-    expect(result?.bytes).toBe(2);
+    expect(result?.bytes).toBe(hqThumb.byteLength);
     expect(calls).toEqual([
       "https://i.ytimg.com/vi/abcdefghij3/mqdefault.jpg",
       "https://i.ytimg.com/vi/abcdefghij3/hqdefault.jpg",
@@ -124,22 +213,31 @@ describe("аватар из превью трека", () => {
     expect(calls).toHaveLength(before);
   });
 
-  it("не принимает слишком большую картинку", async () => {
+  it("не принимает слишком большую картинку и битые байты превью", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => imageResponse(new Uint8Array(AVATAR_MAX_BYTES + 1))),
     );
     expect(await applyTrackAvatar(fakeClient([]), "abcdefghij4")).toBeNull();
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => imageResponse(new Uint8Array([1, 2, 3]))),
+    );
+    expect(await applyTrackAvatar(fakeClient([]), "abcdefghij4")).toBeNull();
+    expect(warn).toHaveBeenCalled();
+
     expect(mocks.uploadAvatar).not.toHaveBeenCalled();
     expect(mocks.uploadS3Avatar).not.toHaveBeenCalled();
   });
 
   it("рендерит пластинку через vinyl-preview в режиме stretch", async () => {
-    const thumb = new Uint8Array([10, 20, 30]);
+    const thumb = jpeg(10);
     const fetchMock = vi.fn(async (input: string | URL | Request) => {
       const url = String(input);
       if (url.startsWith("https://i.ytimg.com/")) return imageResponse(thumb);
-      return new Response(pngBytes, { status: 200, headers: { "Content-Type": "image/png" } });
+      return imageResponse(pngBytes, 200, "image/png");
     });
     vi.stubGlobal("fetch", fetchMock);
     mocks.uploadAvatar.mockResolvedValue("vinyl-md5");
@@ -155,6 +253,7 @@ describe("аватар из превью трека", () => {
       contentType: "image/png",
     });
     expect(result?.data).toEqual(pngBytes);
+    expect(result?.vinylError).toBeUndefined();
 
     const vinylCall = fetchMock.mock.calls.find(([url]) => String(url).includes("/api/vinyl"));
     expect(vinylCall?.[0]).toBe("http://vinyl-preview:8000/api/vinyl?mode=stretch");
@@ -166,8 +265,8 @@ describe("аватар из превью трека", () => {
     expect(mocks.uploadAvatar).toHaveBeenCalledWith(expect.anything(), pngBytes);
   });
 
-  it("откатывается на обычное превью при ошибке vinyl-preview", async () => {
-    const thumb = new Uint8Array([4, 5]);
+  it("откатывается на обычное превью при ошибке vinyl-preview и сообщает причину", async () => {
+    const thumb = jpeg(4);
     let vinylResponse: () => Response = () => new Response("busy", { status: 503 });
     const fetchMock = vi.fn(async (input: string | URL | Request) => {
       const url = String(input);
@@ -185,8 +284,9 @@ describe("аватар из превью трека", () => {
       transport: "classic",
       source: "thumbnail",
       md5: "plain-md5",
-      bytes: 2,
+      bytes: thumb.byteLength,
       contentType: "image/jpeg",
+      vinylError: "vinyl-preview ответил 503",
     });
     expect(down?.data).toEqual(thumb);
     expect(mocks.uploadAvatar).toHaveBeenLastCalledWith(expect.anything(), thumb);
@@ -198,15 +298,16 @@ describe("аватар из превью трека", () => {
       vinylPreviewUrl: "http://vinyl-preview:8000",
     });
     expect(broken?.source).toBe("thumbnail");
+    expect(broken?.vinylError).toContain("повреждённый PNG");
     expect(mocks.uploadAvatar).toHaveBeenLastCalledWith(expect.anything(), thumb);
   });
 
   it("передаёт в vinyl-preview выбранный режим", async () => {
-    const thumb = new Uint8Array([11, 22]);
+    const thumb = jpeg(11);
     const fetchMock = vi.fn(async (input: string | URL | Request) => {
       const url = String(input);
       if (url.startsWith("https://i.ytimg.com/")) return imageResponse(thumb);
-      return new Response(pngBytes, { status: 200, headers: { "Content-Type": "image/png" } });
+      return imageResponse(pngBytes, 200, "image/png");
     });
     vi.stubGlobal("fetch", fetchMock);
     mocks.uploadAvatar.mockResolvedValue("ring-md5");
@@ -223,7 +324,15 @@ describe("аватар из превью трека", () => {
   it("загружает пользовательскую дефолтную аватарку и откатывается на встроенную", async () => {
     const dir = mkdtempSync(join(tmpdir(), "ts6dj-default-"));
     const custom = join(dir, "custom.png");
-    writeFileSync(custom, pngBytes);
+    const customJpeg = join(dir, "custom.jpg");
+    const wrongSize = join(dir, "small.png");
+    const invalid = join(dir, "invalid.png");
+    const customPng = pngHeader(320, 320);
+    const customJpegBytes = jpegHeader(320, 320);
+    writeFileSync(custom, customPng);
+    writeFileSync(customJpeg, customJpegBytes);
+    writeFileSync(wrongSize, pngHeader(256, 256));
+    writeFileSync(invalid, "not an image");
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     try {
       configureDefaultAvatar(custom);
@@ -233,10 +342,20 @@ describe("аватар из превью трека", () => {
         source: "default",
         transport: "classic",
         md5: "custom-md5",
-        bytes: pngBytes.byteLength,
+        bytes: customPng.byteLength,
         contentType: "image/png",
       });
-      expect(customResult?.data).toEqual(pngBytes);
+      expect(customResult?.data).toEqual(customPng);
+
+      configureDefaultAvatar(customJpeg);
+      mocks.uploadAvatar.mockResolvedValue("custom-jpeg-md5");
+      const jpegResult = await applyDefaultAvatar(fakeClient([]));
+      expect(jpegResult).toMatchObject({
+        source: "default",
+        md5: "custom-jpeg-md5",
+        bytes: customJpegBytes.byteLength,
+        contentType: "image/jpeg",
+      });
 
       configureDefaultAvatar(join(dir, "missing.png"));
       expect(warn).toHaveBeenCalled();
@@ -246,10 +365,51 @@ describe("аватар из превью трека", () => {
       expect(builtin?.contentType).toBe("image/png");
       expect(builtin?.bytes).toBeGreaterThan(1000);
       expect(builtin?.bytes).toBeLessThanOrEqual(AVATAR_MAX_BYTES);
+
+      configureDefaultAvatar(wrongSize);
+      mocks.uploadAvatar.mockResolvedValue("builtin-2-md5");
+      const wrongSizeFallback = await applyDefaultAvatar(fakeClient([]));
+      expect(wrongSizeFallback?.data).toEqual(builtin?.data);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("320×320"));
+
+      configureDefaultAvatar(invalid);
+      mocks.uploadAvatar.mockResolvedValue("builtin-3-md5");
+      const invalidFallback = await applyDefaultAvatar(fakeClient([]));
+      expect(invalidFallback?.data).toEqual(builtin?.data);
     } finally {
       configureDefaultAvatar(undefined);
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("сжимает слишком большой PNG с пластинкой через ffmpeg", async () => {
+    const thumb = jpeg(12);
+    const large = noisyPng(320, 8, 12345);
+    expect(large.byteLength).toBeGreaterThan(AVATAR_MAX_BYTES);
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.startsWith("https://i.ytimg.com/")) return imageResponse(thumb);
+      return imageResponse(large, 200, "image/png");
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    mocks.uploadAvatar.mockResolvedValue("shrunk-md5");
+
+    const result = await applyTrackAvatar(fakeClient([]), "abcdefghij9", {
+      vinylPreviewUrl: "http://vinyl-preview:8000",
+    });
+    expect(result).toMatchObject({
+      transport: "classic",
+      source: "vinyl",
+      md5: "shrunk-md5",
+      contentType: "image/png",
+    });
+    expect(result?.bytes).toBeGreaterThan(0);
+    expect(result?.bytes).toBeLessThanOrEqual(AVATAR_MAX_BYTES);
+    expect(result?.data.byteLength).toBe(result?.bytes);
+    expect(Array.from(result?.data.slice(0, 8) ?? [])).toEqual([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    ]);
+    expect(mocks.uploadAvatar).toHaveBeenCalledWith(expect.anything(), result?.data);
   });
 
   it("сохраняет и загружает режим пластинки", () => {
