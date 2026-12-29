@@ -2,6 +2,7 @@
   "name": "ts6dj",
   "version": "0.1.0",
   "description": "TeamSpeak 6 music bot playing YouTube via yt-dlp",
+  "license": "AGPL-3.0-only",
   "type": "module",
   "engines": {
     "node": ">=22.12"
