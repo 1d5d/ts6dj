@@ -412,10 +412,10 @@ export class MusicController {
       await this.startTrack(queued.track, queued.requestedBy, epoch);
       if (epoch !== this.epoch) return;
       this.preloadNext(epoch);
-    } catch {
+    } catch (error) {
       if (epoch !== this.epoch) return; // старт отменён — не сообщаем об ошибке устаревшего трека
       // Ошибка загрузки трека: сообщаем и пробуем дальнейший.
-      this.events.onTrackFailed(queued.track.title);
+      this.events.onTrackFailed(error instanceof Error ? error.message : "не удалось скачать трек");
       this.loading = false;
       const next = this.queue.takeNext();
       if (next !== null) {

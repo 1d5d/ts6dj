@@ -1,0 +1,205 @@
+# CONTEXT.MD — контекст проекта ts6dj
+
+Краткий справочник по архитектуре, решениям и эксплуатации для разработчиков и
+тех, кто готовит проект к публикации. Заменяет прежний `PLAN.md`.
+
+## Что это
+
+`ts6dj` — музыкальный бот для TeamSpeak 6: подключается к серверу как обычный
+голосовой клиент (нативный протокол TS3/TS6 через `@honeybbq/teamspeak`, без
+официального клиента и PulseAudio), ищет и скачивает аудио с YouTube через
+`yt-dlp`, декодирует и нормализует звук `ffmpeg`, кодирует в Opus и отправляет
+в голосовой канал. Управление — командами в чате TeamSpeak.
+
+## Стек
+
+| Слой | Технология |
+|---|---|
+| Рантайм | Node.js ≥ 22.12, TypeScript, ESM |
+| TS-протокол | `@honeybbq/teamspeak` |
+| Извлечение YouTube | `yt-dlp` (pin в `Dockerfile`), `yt-dlp-ejs`, `bgutil-ytdlp-pot-provider` |
+| Аудио | `ffmpeg` (PCM 48 kHz stereo, `loudnorm`), `@discordjs/opus` (CBR 96 kbps) |
+| Тесты | `vitest` |
+| Деплой | Docker / docker compose, опционально `deploy.sh` |
+
+## Аудио-конвейер
+
+```
+yt-dlp --dump-single-json → URL аудиопотока (Opus 251 / m4a)
+  → Range-скачивание в LRU-кэш (.part → rename)
+  → ffmpeg (PCM s16le 48 kHz stereo, loudnorm I=-16 TP=-1.5 LRA=11)
+  → громкость → libopus (музыкальный режим, CBR 96 kbps) → Opus-кадры в TS
+```
+
+Отправка кадров идёт в реальном времени (кадр каждые 20 мс), пауза реализована
+через backpressure stdout `ffmpeg`.
+
+## Структура репозитория
+
+```
+src/
+├── index.ts             # вход: конфиг, prewarm yt-dlp, подключение, события
+├── config.ts            # загрузка и валидация переменных окружения
+├── controller.ts        # очередь + проигрыватель + предзагрузка + радио
+├── ts/
+│   ├── connection.ts    # identity, подключение, reconnect, anti-flood
+│   └── chat.ts          # парсер команд, ответы в чат/личку
+├── audio/
+│   ├── ytdlp.ts         # пул конфигураций YouTube, воркеры, breaker, кэш
+│   ├── player.ts        # состояние idle/loading/playing/paused
+│   ├── pipeline.ts      # ffmpeg → PCM → Opus → TS
+│   └── encoder.ts       # Opus-энкодер, громкость, форматирование времени
+├── queue/
+│   ├── queue.ts         # FIFO-очередь с лимитом
+│   └── search.ts        # сессии !search → !play N (TTL 5 минут)
+└── i18n/ru.ts           # все тексты ответов
+ytdlp_worker.py          # тёплый Python-воркер: yt_dlp.main() in-process (JSON-lines)
+tests/                   # vitest: unit + интеграция с ffmpeg
+Dockerfile               # multi-stage сборка, non-root пользователь bot
+docker-compose.yml       # ts6dj + bgutil-provider, volumes, security_opt/cap_drop
+deploy.sh                # локальные проверки + rsync + docker compose на сервере
+.env.example             # шаблон конфигурации
+```
+
+## Ключевые решения
+
+### Пул конфигураций YouTube и circuit breaker
+
+YouTube периодически ломает отдельные клиентские конфигурации (`403` на
+скачивании) и меняет поведение рекламных пауз. Вместо фиксации одного клиента
+`src/audio/ytdlp.ts` перебирает `PLAYER_CANDIDATES` по приоритету:
+
+1. `tv_embedded_adctx`, `tv_samsung_adctx`, `web_music_adctx` — с
+   `use_ad_playback_context=true` (без рекламной паузы);
+2. `tv_samsung`, `tv_embedded`, `web_music` — без ad context.
+
+У всех кандидатов `fetch_pot=always` (GVS PO-токен, Opus 251 ~130 kbps).
+`ytdlp_worker.py` патчит `SUPPORTS_AD_PLAYBACK_CONTEXT = True` для этих
+клиентов, иначе yt-dlp не принимает флаг.
+
+Для каждого кандидата:
+
+1. `extractFromSource` вызывает `yt-dlp --dump-single-json` (без скачивания) и
+   разбирает ответ через `parseExtraction`. Для `ytsearchN:` перебирает позиции
+   `--playlist-items 1..N`, пропуская live-трансляции (`--match-filter !is_live`).
+2. `waitForStream` проверяет URL Range-запросом на 1 МБ. Если поток ещё не готов
+   (реклама, `available_at` в будущем), опрашивает каждые 250 мс до
+   `available_at + 2 с`, но не дольше 15 с. `403/401/400` после `available_at`
+   считается отказом кандидата.
+3. `downloadStream` качает файл Range-частями по 8 МБ в `.part` и атомарно
+   переименовывает в `<id>.<ext>`. **Важно:** googlevideo отдаёт полное тело
+   только при `Range`; обычный GET без Range может оборваться после ~128 КБ.
+4. `CandidateBreaker` при `403/401/400` открывает кандидату circuit на 15 мин с
+   экспоненциальным ростом до 60 мин. После cooldown кандидат снова доступен
+   как canary; успех сбрасывает состояние.
+
+### Тёплый пул воркеров yt-dlp
+
+Каждый запуск CLI `yt-dlp` тратит ~0.9–1 с на импорт Python и загрузку
+экстракторов. `ytdlp_worker.py` держит `yt_dlp.main()` в долгоживущем процессе
+(JSON-lines через stdin/stdout, протокол вынесен на dup'нутый fd, чтобы вывод
+плагинов/ffmpeg не ломал его). Пул по умолчанию 3 воркера
+(`YTDLP_WORKERS`): до 2 фоновых предзагрузок + свободный слот для
+интерактивного запроса. Плагины загружаются один раз (повторная регистрация
+PoToken-провайдеров в одном процессе падает с `AssertionError`).
+
+Каждый воркер работает с приватной копией `cookies.txt` в `/tmp` (0600) и
+перечитывает общий файл, если он изменился; общий файл не изменяется.
+
+### PO-токены и кэш player JS
+
+В `docker-compose.yml` поднят `bgutil-provider` (HTTP на 4416). Бот передаёт
+`--extractor-args youtubepot-bgutilhttp:base_url=...` и `--js-runtimes node`.
+В `Dockerfile` включён `_ENABLE_PREPROCESSED_PLAYER_CACHE = True` в `yt-dlp-ejs`
+(в апстриме выключен): кэш предобработанных player JS ускоряет решение
+n-challenge с ~3–4 с до ~0.5 с на слабом CPU. Кэш лежит в volume
+`yt-dlp-cache` (`/home/bot/.cache/yt-dlp`).
+
+### Кэш треков, очередь, предзагрузка, радио
+
+- `TrackCache` — LRU по mtime в `CACHE_DIR` с лимитом `CACHE_MAX_MB` (512 МБ).
+- `MusicController` качает вперёд до 2 треков очереди; `inFlight` дедуплицирует
+  параллельные загрузки одного id; эпохи защищают от гонок skip/stop.
+- Радио: после старта трека при почти пустой очереди тянет микс `RD<id>`
+  (`fetchRecommendations`), добавляет до `RADIO_TRACKS` треков, помнит
+  `RADIO_HISTORY` недавних id. Если очередь опустела без предзагрузки — fallback
+  с синхронным запросом рекомендаций.
+- Live-трансляции не поддерживаются и отфильтровываются (`!is_live`); yt-dlp
+  может завершаться с кодом `101` после `--max-downloads` — это штатный успех
+  при непустом JSON.
+
+### Безопасность и публикация
+
+- `.env`, `cookies.txt`, `data/` (identity), `dist/`, `.remote-host`, `*.log`
+  в `.gitignore`; `.dockerignore` исключает их из контекста сборки.
+- В контейнере non-root пользователь `bot`, `no-new-privileges:true`,
+  `cap_drop: ALL`; identity бота хранится в volume `ts6dj-data`.
+- В репозитории нет адресов серверов, паролей и cookies; `deploy.sh` берёт
+  хост из `TS6DJ_REMOTE_HOST` или `.remote-host`.
+- Не коммитьте реальные cookies и identity. Для публичного репозитория стоит
+  выбрать лицензию (сейчас файл лицензии отсутствует).
+
+## Команды
+
+| Команда | Действие |
+|---|---|
+| `!play <ссылка \| запрос>` | трек/плейлист YouTube или первый результат поиска |
+| `!search <запрос>` | 5 результатов, затем `!play <номер>` |
+| `!pause` / `!resume` / `!skip` / `!stop` | управление воспроизведением |
+| `!queue` / `!remove N` / `!clear` / `!np` | очередь и текущий трек |
+| `!radio [on\|off]` | авторекомендации после конца очереди |
+| `!volume <0–150>` | громкость |
+| `!help` | справка |
+
+Синонимы: `!p`, `!s`, `!pa`, `!q`, `!rm`, `!vol`.
+
+## Переменные окружения
+
+Полный шаблон — `.env.example`. Основные:
+
+- TeamSpeak: `TS_HOST` (обязательно), `TS_CHANNEL` (по умолчанию `Музыка`),
+  `TS_NICKNAME`, `TS_SERVER_PASSWORD`, `TS_CHANNEL_PASSWORD`, `TS_PRIVILEGE_KEY`;
+- команды и звук: `COMMAND_PREFIX`, `DEFAULT_VOLUME`, `VOLUME_MAX`, `SHOW_STATUS`,
+  `AUTO_PAUSE`, `SEARCH_RESULTS`, `QUEUE_MAX`, `PLAYLIST_MAX`;
+- данные и сеть: `DATA_DIR`, `CACHE_DIR`, `CACHE_MAX_MB`, `YTDLP_WORKERS`,
+  `YT_DLP_COOKIES`, `YT_DLP_POT_BASE_URL`;
+- радио: `RADIO_ENABLED`, `RADIO_TRACKS`, `RADIO_HISTORY`.
+
+## Разработка и проверки
+
+```bash
+npm ci
+npm run typecheck
+npm test            # 64 теста: парсинг, очередь, кэш, чат, контроллер, ffmpeg
+npm run build
+npm run dev         # tsx + .env
+```
+
+Docker:
+
+```bash
+touch cookies.txt   # иначе Docker создаст каталог на месте bind-mount
+cp .env.example .env
+docker compose up -d --build
+docker compose logs -f
+```
+
+`deploy.sh` (опционально, для своего сервера): `TS6DJ_REMOTE_HOST=user@host
+./deploy.sh deploy` — typecheck + тесты, rsync, пересборка и рестарт контейнера.
+
+## Известные ограничения и диагностика
+
+- **`Sign in to confirm you're not a bot` / `400 invalid argument`**: YouTube
+  требует cookies для серверных IP; заполните `cookies.txt` (Netscape-формат) и
+  перезапустите. Без cookies non-cookie клиенты часто получают bot-check.
+- **`HTTP Error 403` при скачивании**: сломанная конфигурация клиента YouTube;
+  breaker временно исключит её и переключится на следующую. Если сломаны все —
+  обновите `yt-dlp` и `bgutil-provider` (YouTube меняет BotGuard/плеер).
+- **Рекламная пауза ~5 с**: adctx-кандидат недоступен, сработал обычный клиент;
+  `waitForStream` опрашивает поток каждые 250 мс вместо слепого сна.
+- **Живые трансляции**: не поддерживаются, отфильтровываются в поиске и
+  извлечении.
+- **Кэш плеера и cookies в Docker**: volumes `yt-dlp-cache`, `bgutil-cache`,
+  `ts6dj-data`; не удаляйте `ts6dj-data`, иначе бот потеряет identity и права.
+- **Маршрутизации/VPN в проекте нет**: извлечение, проверка и скачивание идут
+  с одного IP.

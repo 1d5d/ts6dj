@@ -8,7 +8,7 @@
 [yt-dlp](https://github.com/yt-dlp/yt-dlp) (поиск и извлечение потоков) и
 ffmpeg (PCM → Opus, выравнивание громкости через loudnorm).
 
-Подробнее об архитектуре — в [PLAN.md](PLAN.md).
+Архитектура, структура кода и ключевые решения описаны в [CONTEXT.MD](CONTEXT.MD).
 
 ## Возможности
 
@@ -27,12 +27,17 @@ ffmpeg (PCM → Opus, выравнивание громкости через lou
 Нужны Docker и docker compose plugin.
 
 ```bash
-git clone <этот репозиторий> ts6dj && cd ts6dj
+git clone <url-репозитория> ts6dj && cd ts6dj
 cp .env.example .env
+touch cookies.txt  # файл-заглушка для bind-mount; cookies можно положить позже
 nano .env          # минимум: TS_HOST, TS_CHANNEL
 docker compose up -d --build
 docker compose logs -f
 ```
+
+Если YouTube отвечает «Sign in to confirm you're not a bot», заполните `cookies.txt`
+(см. раздел ниже). Пустой файл тоже валиден — бот запустится, но на серверных IP
+YouTube чаще требует cookies.
 
 Зайдите в канал бота и напишите `!help`.
 
@@ -118,8 +123,10 @@ YouTube часто блокирует анонимное скачивание с
 1. В браузере, где вы залогинены в YouTube, экспортируйте cookies расширением
    «Get cookies.txt LOCALLY» (формат Netscape) для домена youtube.com.
 2. Положите файл как `cookies.txt` рядом с `docker-compose.yml`.
-3. В `docker-compose.yml` объём уже примонтирован (без `:ro` — yt-dlp обновляет
-   cookies при каждом запросе), переменная `YT_DLP_COOKIES=/app/cookies.txt` задана.
+3. В `docker-compose.yml` файл уже примонтирован в контейнер, переменная
+   `YT_DLP_COOKIES=/app/cookies.txt` задана. Воркеры yt-dlp читают общий файл,
+   но пишут только в свои приватные копии, поэтому общий `cookies.txt` не
+   повреждается при параллельных запросах.
 4. Перезапустите: `docker compose up -d --build`.
 
 **2. JavaScript-рантайм для «n challenge»** (свежий yt-dlp):

@@ -8,7 +8,6 @@ import {
   isPlaylistUrl,
   isYouTubeUrl,
   resolvePlaylist,
-  resolveStream,
   searchTracks,
   downloadTrackWithMeta,
   type TrackInfo,
