@@ -615,7 +615,8 @@ export const appJs = `'use strict';
     modeSelect.disabled = !av.vinylEnabled || state.avatarBusy;
     if (!av.vinylEnabled) {
       $('avatar-status').textContent = 'vinyl-preview не настроен';
-      return;
+    } else if (av.nowPlayingEnabled === false) {
+      $('avatar-status').textContent = 'Превью трека выключено (AVATAR_NOW_PLAYING=false) — используется стандартная аватарка';
     }
     var img = $('avatar-preview');
     var empty = $('avatar-empty');
@@ -627,14 +628,17 @@ export const appJs = `'use strict';
       }
       img.classList.remove('hidden');
       empty.classList.add('hidden');
-      var source = av.preview.source === 'vinyl' ? 'пластинка' : 'обычное превью';
-      $('avatar-meta').textContent = source + ' · режим: ' + avatarModeLabel(av.preview.mode) + ' · ' + fmtBytes(av.preview.bytes);
+      var source = av.preview.source === 'vinyl' ? 'пластинка' : (av.preview.source === 'default' ? 'стандартная' : 'обычное превью');
+      var meta = source;
+      if (av.preview.mode) meta += ' · режим: ' + avatarModeLabel(av.preview.mode);
+      meta += ' · ' + fmtBytes(av.preview.bytes);
+      $('avatar-meta').textContent = meta;
     } else {
       img.classList.add('hidden');
       img.removeAttribute('src');
       img.removeAttribute('data-src');
       empty.classList.remove('hidden');
-      empty.textContent = d.nowPlaying ? 'Готовлю превью…' : 'Появится, когда заиграет трек';
+      empty.textContent = d.nowPlaying ? 'Готовлю превью…' : 'Стандартная аватарка';
       $('avatar-meta').textContent = '';
     }
   }

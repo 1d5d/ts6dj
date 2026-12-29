@@ -1,10 +1,19 @@
 import { spawn } from "node:child_process";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { ServerExtension } from "@honeybbq/teamspeak";
 import type { Client } from "@honeybbq/teamspeak/client";
 import { removeAvatar, uploadAvatar } from "@honeybbq/teamspeak/file/classic";
 import { removeS3Avatar, uploadS3Avatar } from "@honeybbq/teamspeak/file/s3";
+import {
+  DEFAULT_VINYL_MODE,
+  VINYL_MODES,
+  isVinylMode,
+  type VinylMode,
+} from "./avatarModes.js";
+
+export { DEFAULT_VINYL_MODE, VINYL_MODES, isVinylMode, type VinylMode };
 
 /** Лимит размера аватара по умолчанию (i_client_max_avatar_filesize). */
 export const AVATAR_MAX_BYTES = 200_000;
@@ -13,17 +22,15 @@ const THUMB_TIMEOUT_MS = 5_000;
 const VINYL_TIMEOUT_MS = 5_000;
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
 
-/** Режимы наложения vinyl-preview. */
-export const VINYL_MODES = ["crop", "contain", "ring", "stretch"] as const;
-export type VinylMode = (typeof VINYL_MODES)[number];
-export const DEFAULT_VINYL_MODE: VinylMode = "stretch";
-
-export function isVinylMode(value: unknown): value is VinylMode {
-  return typeof value === "string" && (VINYL_MODES as readonly string[]).includes(value);
-}
+/** Встроенная дефолтная аватарка (assets/avatar-default.png в корне проекта/образа). */
+const BUILTIN_DEFAULT_AVATAR = resolve(
+  dirname(fileURLToPath(import.meta.url)),
+  "../../assets/avatar-default.png",
+);
 
 export type AvatarTransport = "s3" | "classic";
-export type AvatarSource = "thumbnail" | "vinyl";
+export type AvatarSource = "thumbnail" | "vinyl" | "default";
+type AvatarContentType = "image/png" | "image/jpeg";
 
 export interface AvatarOptions {
   /** Адрес сервиса vinyl-preview; если задан, превью рендерится на пластинку. */
@@ -37,16 +44,16 @@ export interface AvatarApplyResult {
   readonly source: AvatarSource;
   readonly md5: string;
   readonly bytes: number;
-  readonly contentType: "image/png" | "image/jpeg";
+  readonly contentType: AvatarContentType;
   readonly data: Uint8Array;
 }
 
 /** Последний сгенерированный аватар — для превью в админ-панели. */
 export interface AvatarPreview {
-  readonly trackId: string;
+  readonly trackId: string | null;
   readonly source: AvatarSource;
   readonly mode: VinylMode | null;
-  readonly contentType: "image/png" | "image/jpeg";
+  readonly contentType: AvatarContentType;
   readonly bytes: number;
   readonly data: Uint8Array;
   readonly version: number;
@@ -54,6 +61,11 @@ export interface AvatarPreview {
 
 let avatarStateFile: string | null = null;
 let vinylMode: VinylMode = DEFAULT_VINYL_MODE;
+interface DefaultAvatar {
+  readonly data: Uint8Array;
+  readonly contentType: AvatarContentType;
+}
+let defaultAvatar: DefaultAvatar | null = null;
 
 function persistAvatarState(): void {
   if (avatarStateFile === null) return;
@@ -71,10 +83,16 @@ function persistAvatarState(): void {
   }
 }
 
-/** Загружает настройки аватарки (режим пластинки) из файла; null — только в памяти. */
-export function configureAvatarState(stateFile: string | null): void {
+/**
+ * Загружает настройки аватарки (режим пластинки) из файла; null — только в памяти.
+ * defaultMode используется, если файл ещё не содержит выбранного в админке режима.
+ */
+export function configureAvatarState(
+  stateFile: string | null,
+  defaultMode: VinylMode = DEFAULT_VINYL_MODE,
+): void {
   avatarStateFile = stateFile;
-  vinylMode = DEFAULT_VINYL_MODE;
+  vinylMode = defaultMode;
   if (stateFile === null) return;
   try {
     const raw = JSON.parse(readFileSync(stateFile, "utf8")) as { vinylMode?: unknown };
@@ -82,7 +100,7 @@ export function configureAvatarState(stateFile: string | null): void {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
       console.warn(
-        `[avatar] Не удалось прочитать ${stateFile}, использую режим ${DEFAULT_VINYL_MODE}:`,
+        `[avatar] Не удалось прочитать ${stateFile}, использую режим ${defaultMode}:`,
         (error as Error).message,
       );
     }
@@ -109,6 +127,53 @@ function isPng(data: Uint8Array): boolean {
     data.byteLength >= PNG_SIGNATURE.length &&
     PNG_SIGNATURE.every((byte, index) => data[index] === byte)
   );
+}
+
+function isJpeg(data: Uint8Array): boolean {
+  return data.byteLength >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff;
+}
+
+function imageContentType(data: Uint8Array): AvatarContentType | null {
+  if (isPng(data)) return "image/png";
+  if (isJpeg(data)) return "image/jpeg";
+  return null;
+}
+
+/**
+ * Загружает дефолтную аватарку: пользовательский файл (если задан), иначе
+ * встроенный assets/avatar-default.png. При ошибке пользовательского файла
+ * откатывается на встроенный; при ошибке встроенного — аватар будет очищаться.
+ */
+export function configureDefaultAvatar(filePath: string | undefined): void {
+  defaultAvatar = null;
+  const candidates: string[] = [];
+  if (filePath !== undefined && filePath.length > 0) candidates.push(resolve(filePath));
+  candidates.push(BUILTIN_DEFAULT_AVATAR);
+
+  for (const candidate of candidates) {
+    try {
+      const data = new Uint8Array(readFileSync(candidate));
+      const contentType = imageContentType(data);
+      if (contentType === null) {
+        console.warn(`[avatar] ${candidate} не PNG/JPEG, пропускаю`);
+        continue;
+      }
+      if (data.byteLength === 0 || data.byteLength > AVATAR_MAX_BYTES) {
+        console.warn(
+          `[avatar] ${candidate} весит ${data.byteLength} Б (лимит ${AVATAR_MAX_BYTES} Б), пропускаю`,
+        );
+        continue;
+      }
+      defaultAvatar = { data, contentType };
+      return;
+    } catch (error) {
+      console.warn(
+        `[avatar] Не удалось прочитать дефолтную аватарку ${candidate}:`,
+        (error as Error).message,
+      );
+    }
+  }
+  console.warn("[avatar] Дефолтная аватарка недоступна — при простое аватар будет очищаться");
 }
 
 /** Сжимает слишком большой PNG до 256×256 через ffmpeg (альфа-канал сохраняется). */
@@ -282,6 +347,20 @@ async function uploadAvatarBytes(
   }
   const md5 = await uploadAvatar(client, data);
   return { transport: "classic", md5 };
+}
+
+/** Ставит аватаром дефолтную картинку (или null, если она не загружена). */
+export async function applyDefaultAvatar(client: Client): Promise<AvatarApplyResult | null> {
+  if (defaultAvatar === null) return null;
+  const { transport, md5 } = await uploadAvatarBytes(client, defaultAvatar.data);
+  return {
+    transport,
+    source: "default",
+    md5,
+    bytes: defaultAvatar.data.byteLength,
+    contentType: defaultAvatar.contentType,
+    data: defaultAvatar.data,
+  };
 }
 
 /** Ставит аватаром бота превью трека YouTube (или пластинку с ним). Возвращает null, если превью не найдено. */

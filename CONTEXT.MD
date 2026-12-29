@@ -220,8 +220,13 @@ n-challenge с ~3–4 с до ~0.5 с на слабом CPU. Кэш лежит �
 - данные и сеть: `DATA_DIR`, `CACHE_DIR`, `CACHE_MAX_MB`, `YTDLP_WORKERS`,
   `YT_DLP_COOKIES`, `YT_DLP_POT_BASE_URL`;
 - радио: `RADIO_ENABLED`, `RADIO_TRACKS`, `RADIO_HISTORY`;
-- аватарка-пластинка: `VINYL_PREVIEW_URL` (в compose задаётся автоматически,
-  `http://vinyl-preview:8000`; пусто — обычное превью трека);
+- аватарка: `VINYL_PREVIEW_URL` (в compose задаётся автоматически,
+  `http://vinyl-preview:8000`; пусто — обычное превью трека),
+  `AVATAR_NOW_PLAYING` (по умолчанию `true`; `false` — всегда дефолтная),
+  `AVATAR_VINYL_ENABLED` (`true` — использовать vinyl-preview при заданном URL),
+  `AVATAR_VINYL_MODE` (начальный режим, если в `avatar-state.json` ещё не выбран),
+  `AVATAR_DEFAULT_FILE` (свой файл дефолтной аватарки, PNG/JPEG до 200 КБ; пусто —
+  встроенная `assets/avatar-default.png`);
 - админ-панель: `ADMIN_USER`, `ADMIN_PASSWORD` (оба обязательны для включения),
   `ADMIN_BIND` (`127.0.0.1`), `ADMIN_PORT` (`8080`), `ADMIN_PUBLISH`
   (`127.0.0.1:8080`, только compose), `ADMIN_TLS_CERT`/`ADMIN_TLS_KEY`
@@ -233,7 +238,7 @@ n-challenge с ~3–4 с до ~0.5 с на слабом CPU. Кэш лежит �
 ```bash
 npm ci
 npm run typecheck
-npm test            # 106 тестов: парсинг, очередь, кэш, чат, контроллер, ffmpeg, админ-панель, аватар
+npm test            # 107 тестов: парсинг, очередь, кэш, чат, контроллер, ffmpeg, админ-панель, аватар
 npm run build
 npm run dev         # tsx + .env
 ```

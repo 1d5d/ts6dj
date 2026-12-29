@@ -318,7 +318,8 @@ async function handleState(deps: AdminDeps, res: ServerResponse): Promise<void> 
     avatar: {
       mode: deps.getAvatarMode(),
       modes: [...VINYL_MODES],
-      vinylEnabled: config.vinylPreviewUrl !== undefined,
+      vinylEnabled: config.vinylPreviewUrl !== undefined && config.avatarVinylEnabled,
+      nowPlayingEnabled: config.avatarNowPlaying,
       preview:
         avatarPreview === null
           ? null

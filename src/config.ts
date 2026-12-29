@@ -3,6 +3,13 @@
  * через `node --env-file-if-exists=.env`, см. скрипты в package.json).
  */
 
+import {
+  DEFAULT_VINYL_MODE,
+  VINYL_MODES,
+  isVinylMode,
+  type VinylMode,
+} from "./ts/avatarModes.js";
+
 function str(name: string, fallback?: string): string {
   const value = process.env[name];
   if (value !== undefined && value !== "") return value;
@@ -24,6 +31,15 @@ function bool(name: string, fallback: boolean): boolean {
   const raw = process.env[name];
   if (raw === undefined || raw === "") return fallback;
   return raw === "1" || raw.toLowerCase() === "true" || raw.toLowerCase() === "yes";
+}
+
+function vinylMode(name: string, fallback: VinylMode): VinylMode {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return fallback;
+  if (!isVinylMode(raw)) {
+    throw new Error(`${name}: ожидалось одно из ${VINYL_MODES.join(", ")}, получено «${raw}»`);
+  }
+  return raw;
 }
 
 export interface Config {
@@ -85,6 +101,14 @@ export interface Config {
   readonly logFile: string | undefined;
   /** Адрес сервиса vinyl-preview для аватарки-пластинки (если задан) */
   readonly vinylPreviewUrl: string | undefined;
+  /** Свой файл дефолтной аватарки; undefined — встроенный assets/avatar-default.png */
+  readonly avatarDefaultFile: string | undefined;
+  /** Ставить ли превью текущего трека (false — всегда дефолтная аватарка) */
+  readonly avatarNowPlaying: boolean;
+  /** Использовать ли vinyl-preview при заданном URL */
+  readonly avatarVinylEnabled: boolean;
+  /** Начальный режим пластинки, если в админке ещё не выбран */
+  readonly avatarVinylMode: VinylMode;
 }
 
 export function loadConfig(): Config {
@@ -120,5 +144,9 @@ export function loadConfig(): Config {
     adminTlsKey: process.env.ADMIN_TLS_KEY || undefined,
     logFile: process.env.LOG_FILE || undefined,
     vinylPreviewUrl: process.env.VINYL_PREVIEW_URL || undefined,
+    avatarDefaultFile: process.env.AVATAR_DEFAULT_FILE || undefined,
+    avatarNowPlaying: bool("AVATAR_NOW_PLAYING", true),
+    avatarVinylEnabled: bool("AVATAR_VINYL_ENABLED", true),
+    avatarVinylMode: vinylMode("AVATAR_VINYL_MODE", DEFAULT_VINYL_MODE),
   };
 }

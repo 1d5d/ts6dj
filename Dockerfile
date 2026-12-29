@@ -44,6 +44,7 @@ RUN useradd --create-home --shell /usr/sbin/nologin bot \
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 COPY ytdlp_worker.py ./
+COPY assets ./assets
 COPY package.json ./
 
 RUN mkdir -p /app/data && chown -R bot:bot /app

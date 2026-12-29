@@ -7,9 +7,11 @@ import { loadConfig } from "./config.js";
 import { LogCapture } from "./admin/logcapture.js";
 import { startAdminServer, type AdminServer } from "./admin/server.js";
 import {
+  applyDefaultAvatar,
   applyTrackAvatar,
   clearBotAvatar,
   configureAvatarState,
+  configureDefaultAvatar,
   getVinylMode,
   setVinylMode,
   type AvatarPreview,
@@ -21,6 +23,7 @@ import { join } from "node:path";
 
 async function main(): Promise<void> {
   const config = loadConfig();
+  const vinylPreviewUrl = config.avatarVinylEnabled ? config.vinylPreviewUrl : undefined;
   const searches = new SearchSessions();
   let controller: MusicController | null = null;
   let client: Client | null = null;
@@ -29,8 +32,9 @@ async function main(): Promise<void> {
 
   // Рантайм-настройки пула конфигураций YouTube (порядок/выключенные кандидаты).
   configurePlayerPool(join(config.dataDir, "admin-state.json"));
-  // Настройки аватарки (режим пластинки vinyl-preview).
-  configureAvatarState(join(config.dataDir, "avatar-state.json"));
+  // Настройки аватарки (режим пластинки vinyl-preview) и дефолтная картинка.
+  configureAvatarState(join(config.dataDir, "avatar-state.json"), config.avatarVinylMode);
+  configureDefaultAvatar(config.avatarDefaultFile);
 
   const shutdown = (signal: string): void => {
     console.log(`\n[ts6dj] Получен ${signal}, останавливаюсь...`);
@@ -86,22 +90,45 @@ async function main(): Promise<void> {
       next === null ? null : { ...next, version: ++avatarPreviewVersion };
   };
 
-  const applyAvatar = async (c: Client, id: string | null): Promise<void> => {
-    if (id === null) {
+  const applyDefault = async (c: Client, reason: string): Promise<void> => {
+    const result = await applyDefaultAvatar(c);
+    if (result === null) {
       const transport = await clearBotAvatar(c);
       setPreview(null);
-      console.log(`[avatar] Аватар очищен (${transport})`);
+      console.warn(
+        `[avatar] ${reason}; дефолтная аватарка недоступна — аватар очищен (${transport})`,
+      );
+      return;
+    }
+    setPreview({
+      trackId: null,
+      source: "default",
+      mode: null,
+      contentType: result.contentType,
+      bytes: result.bytes,
+      data: result.data,
+    });
+    console.log(
+      `[avatar] Аватар: стандартная (${reason}) · ${result.transport} · ${result.bytes} Б · md5 ${result.md5.slice(0, 8)}`,
+    );
+  };
+
+  const applyAvatar = async (c: Client, id: string | null): Promise<void> => {
+    if (id === null) {
+      await applyDefault(c, "трек не играет");
+      return;
+    }
+    if (!config.avatarNowPlaying) {
+      await applyDefault(c, "превью трека выключено");
       return;
     }
     const mode = getVinylMode();
     const result = await applyTrackAvatar(c, id, {
-      vinylPreviewUrl: config.vinylPreviewUrl,
+      vinylPreviewUrl,
       vinylMode: mode,
     });
     if (result === null) {
-      const transport = await clearBotAvatar(c);
-      setPreview(null);
-      console.warn(`[avatar] Превью для ${id} не найдено — аватар очищен (${transport})`);
+      await applyDefault(c, `превью ${id} не найдено`);
       return;
     }
     setPreview({

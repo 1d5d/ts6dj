@@ -144,6 +144,10 @@ function baseConfig(overrides: Partial<Config> = {}): Config {
     adminTlsKey: undefined,
     logFile: undefined,
     vinylPreviewUrl: undefined,
+    avatarDefaultFile: undefined,
+    avatarNowPlaying: true,
+    avatarVinylEnabled: true,
+    avatarVinylMode: "stretch",
     ...overrides,
   };
 }
@@ -366,6 +370,7 @@ describe("админ-панель: API", () => {
       mode: "stretch",
       modes: ["crop", "contain", "ring", "stretch"],
       vinylEnabled: false,
+      nowPlayingEnabled: true,
       preview: null,
     });
 

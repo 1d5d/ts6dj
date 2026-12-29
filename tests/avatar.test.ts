@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Client } from "@honeybbq/teamspeak/client";
@@ -22,9 +22,11 @@ vi.mock("@honeybbq/teamspeak/file/classic", () => ({
 
 import {
   AVATAR_MAX_BYTES,
+  applyDefaultAvatar,
   applyTrackAvatar,
   clearBotAvatar,
   configureAvatarState,
+  configureDefaultAvatar,
   getVinylMode,
   isVinylMode,
   setVinylMode,
@@ -38,6 +40,7 @@ const imageResponse = (bytes: Uint8Array, status = 200) =>
 
 beforeEach(() => {
   vi.clearAllMocks();
+  configureDefaultAvatar(undefined);
 });
 
 afterEach(() => {
@@ -217,6 +220,38 @@ describe("аватар из превью трека", () => {
     expect(vinylCall?.[0]).toBe("http://vinyl-preview:8000/api/vinyl?mode=ring");
   });
 
+  it("загружает пользовательскую дефолтную аватарку и откатывается на встроенную", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ts6dj-default-"));
+    const custom = join(dir, "custom.png");
+    writeFileSync(custom, pngBytes);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      configureDefaultAvatar(custom);
+      mocks.uploadAvatar.mockResolvedValue("custom-md5");
+      const customResult = await applyDefaultAvatar(fakeClient([]));
+      expect(customResult).toMatchObject({
+        source: "default",
+        transport: "classic",
+        md5: "custom-md5",
+        bytes: pngBytes.byteLength,
+        contentType: "image/png",
+      });
+      expect(customResult?.data).toEqual(pngBytes);
+
+      configureDefaultAvatar(join(dir, "missing.png"));
+      expect(warn).toHaveBeenCalled();
+      mocks.uploadAvatar.mockResolvedValue("builtin-md5");
+      const builtin = await applyDefaultAvatar(fakeClient([]));
+      expect(builtin?.source).toBe("default");
+      expect(builtin?.contentType).toBe("image/png");
+      expect(builtin?.bytes).toBeGreaterThan(1000);
+      expect(builtin?.bytes).toBeLessThanOrEqual(AVATAR_MAX_BYTES);
+    } finally {
+      configureDefaultAvatar(undefined);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("сохраняет и загружает режим пластинки", () => {
     const dir = mkdtempSync(join(tmpdir(), "ts6dj-avatar-"));
     const file = join(dir, "avatar-state.json");
@@ -229,8 +264,8 @@ describe("аватар из превью трека", () => {
       configureAvatarState(file);
       expect(getVinylMode()).toBe("contain");
 
-      configureAvatarState(null);
-      expect(getVinylMode()).toBe("stretch");
+      configureAvatarState(null, "ring");
+      expect(getVinylMode()).toBe("ring");
       expect(isVinylMode("crop")).toBe(true);
       expect(isVinylMode("bogus")).toBe(false);
     } finally {
