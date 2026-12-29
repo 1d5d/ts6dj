@@ -1,4 +1,4 @@
-import { mkdir, readdir, rm, stat, utimes } from "node:fs/promises";
+import { mkdir, open, readdir, rename, rm, stat, utimes } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
@@ -72,18 +72,29 @@ const BASE_ARGS = [
 // он гарантированно есть в Docker-образе, без него не решается «n challenge» YouTube.
 const RUNTIME_ARGS = ["--js-runtimes", "node"];
 
-// tv_samsung + GVS PO-токен (fetch_pot=always): полноценный аудиопоток 251
-// (opus ~130 kbps). use_ad_playback_context больше не используем: после
-// изменения YouTube такие URL отдают 403 на полной загрузке. С обычным
-// запросом tv_samsung yt-dlp пережидает рекламную паузу (~5 с), зато трек
-// гарантированно скачивается.
-const PLAYER_CLIENT_ARGS = [
-  "--extractor-args",
-  "youtube:player_client=tv_samsung;fetch_pot=always",
+export interface PlayerCandidate {
+  readonly id: string;
+  readonly client: string;
+  readonly adPlaybackContext: boolean;
+  readonly fetchPot: "always" | "never";
+}
+
+// Пул способов извлечь аудиопоток. Сначала пробуем конфигурации без рекламной
+// паузы (ad playback context), затем надёжный базовый tv_samsung и его резервы.
+// Если кандидат отдаёт 403, он временно исключается circuit breaker'ом.
+export const PLAYER_CANDIDATES: readonly PlayerCandidate[] = [
+  { id: "tv_embedded_adctx", client: "tv_embedded", adPlaybackContext: true, fetchPot: "always" },
+  { id: "tv_samsung_adctx", client: "tv_samsung", adPlaybackContext: true, fetchPot: "always" },
+  { id: "web_music_adctx", client: "web_music", adPlaybackContext: true, fetchPot: "always" },
+  { id: "tv_samsung", client: "tv_samsung", adPlaybackContext: false, fetchPot: "always" },
+  { id: "tv_embedded", client: "tv_embedded", adPlaybackContext: false, fetchPot: "always" },
+  { id: "web_music", client: "web_music", adPlaybackContext: false, fetchPot: "always" },
 ];
 
+const DEFAULT_CANDIDATE = PLAYER_CANDIDATES.find((candidate) => candidate.id === "tv_samsung")!;
+
 // Прямые эфиры (например, 24/7 lofi-радио) не заканчиваются и никогда не
-// докачаются до after_move — yt-dlp должен пропускать их как неподходящие.
+// докачаются — yt-dlp должен пропускать их как неподходящие.
 const NO_LIVE_ARGS = ["--match-filter", "!is_live"];
 
 /** yt-dlp пропустил все кандидаты из-за фильтра «не прямой эфир» (exit code 0). */
@@ -97,25 +108,75 @@ const JSON_ARGS = [...BASE_ARGS, ...RUNTIME_ARGS, "--flat-playlist", "--dump-sin
 /** Путь к cookies.txt (обходит блок «Sign in to confirm» на серверных IP). */
 const COOKIES_FILE = process.env.YT_DLP_COOKIES || "";
 
-function commonArgs(): string[] {
-  const args = [...BASE_ARGS, ...RUNTIME_ARGS, ...PLAYER_CLIENT_ARGS];
+export function playerClientExtractorArg(candidate: PlayerCandidate): string {
+  const parts = [`player_client=${candidate.client}`];
+  if (candidate.adPlaybackContext) parts.push("use_ad_playback_context=true");
+  parts.push(`fetch_pot=${candidate.fetchPot}`);
+  return `youtube:${parts.join(";")}`;
+}
+
+function withYouTubeArgs(args: string[], candidate: PlayerCandidate): string[] {
+  const result = [...args, "--extractor-args", playerClientExtractorArg(candidate)];
   // PO-токены: сервер генератора (bgutil), если задан.
   const potBaseUrl = process.env.YT_DLP_POT_BASE_URL;
   if (potBaseUrl !== undefined && potBaseUrl.length > 0) {
-    args.push("--extractor-args", `youtubepot-bgutilhttp:base_url=${potBaseUrl}`);
+    result.push("--extractor-args", `youtubepot-bgutilhttp:base_url=${potBaseUrl}`);
   }
-  if (COOKIES_FILE.length > 0) args.push("--cookies", COOKIES_FILE);
-  return args;
+  if (COOKIES_FILE.length > 0) result.push("--cookies", COOKIES_FILE);
+  return result;
 }
 
-function jsonArgs(): string[] {
-  const args = [...JSON_ARGS, ...PLAYER_CLIENT_ARGS];
-  const potBaseUrl = process.env.YT_DLP_POT_BASE_URL;
-  if (potBaseUrl !== undefined && potBaseUrl.length > 0) {
-    args.push("--extractor-args", `youtubepot-bgutilhttp:base_url=${potBaseUrl}`);
+function commonArgs(candidate: PlayerCandidate = DEFAULT_CANDIDATE): string[] {
+  return withYouTubeArgs([...BASE_ARGS, ...RUNTIME_ARGS], candidate);
+}
+
+function jsonArgs(candidate: PlayerCandidate = DEFAULT_CANDIDATE): string[] {
+  return withYouTubeArgs([...JSON_ARGS], candidate);
+}
+
+export class CandidateBreaker {
+  private readonly state = new Map<string, { failures: number; openUntil: number }>();
+
+  constructor(
+    private readonly baseCooldownMs = 15 * 60_000,
+    private readonly maxCooldownMs = 60 * 60_000,
+  ) {}
+
+  isOpen(id: string, now = Date.now()): boolean {
+    const state = this.state.get(id);
+    return state !== undefined && state.openUntil > now;
   }
-  if (COOKIES_FILE.length > 0) args.push("--cookies", COOKIES_FILE);
-  return args;
+
+  openUntil(id: string): number | null {
+    return this.state.get(id)?.openUntil ?? null;
+  }
+
+  recordFailure(id: string, now = Date.now()): void {
+    const previous = this.state.get(id);
+    const failures = (previous?.failures ?? 0) + 1;
+    const cooldown = Math.min(this.baseCooldownMs * 2 ** (failures - 1), this.maxCooldownMs);
+    this.state.set(id, { failures, openUntil: now + cooldown });
+  }
+
+  recordSuccess(id: string): void {
+    this.state.delete(id);
+  }
+}
+
+const breaker = new CandidateBreaker();
+
+/** Доступные кандидаты в порядке приоритета; если открыты все — один самый ранний canary. */
+export function orderPlayerCandidates(
+  now = Date.now(),
+  candidates: readonly PlayerCandidate[] = PLAYER_CANDIDATES,
+  state: CandidateBreaker = breaker,
+): PlayerCandidate[] {
+  const available = candidates.filter((candidate) => !state.isOpen(candidate.id, now));
+  if (available.length > 0) return available;
+  if (candidates.length === 0) return [];
+  return [...candidates]
+    .sort((a, b) => (state.openUntil(a.id) ?? 0) - (state.openUntil(b.id) ?? 0))
+    .slice(0, 1);
 }
 
 interface SpawnResult {
@@ -361,8 +422,13 @@ export function prewarmYtdlp(): void {
   }
 }
 
-function runYtdlp(args: readonly string[], timeoutMs: number, mode: "json" | "raw" = "json"): Promise<SpawnResult> {
-  const fullArgs = [...(mode === "json" ? jsonArgs() : commonArgs()), ...args];
+function runYtdlp(
+  args: readonly string[],
+  timeoutMs: number,
+  mode: "json" | "raw" = "json",
+  candidate: PlayerCandidate = DEFAULT_CANDIDATE,
+): Promise<SpawnResult> {
+  const fullArgs = [...(mode === "json" ? jsonArgs(candidate) : commonArgs(candidate)), ...args];
   return new Promise((resolve, reject) => {
     const job: PendingJob = { args: fullArgs, timeoutMs, resolve, reject, timer: null };
     workerQueue.push(job);
@@ -383,6 +449,98 @@ function parseJson(stdout: string): Record<string, unknown> {
     throw new YtdlpError("unknown", "yt-dlp вернул не JSON");
   }
   return JSON.parse(stdout.slice(start, end + 1)) as Record<string, unknown>;
+}
+
+export interface ExtractedStream {
+  readonly id: string;
+  readonly title: string;
+  readonly durationSec: number | null;
+  readonly webpageUrl: string;
+  readonly formatId: string | null;
+  readonly ext: string;
+  readonly url: string;
+  readonly httpHeaders: Readonly<Record<string, string>>;
+  readonly availableAtMs: number | null;
+  readonly filesize: number | null;
+}
+
+export type ExtractionResult =
+  | { readonly kind: "ok"; readonly stream: ExtractedStream }
+  | { readonly kind: "live" }
+  | { readonly kind: "empty" };
+
+/** Разбор `--dump-single-json`: ссылка на поток, метаданные, заголовки, available_at. */
+export function parseExtraction(json: Record<string, unknown>): ExtractionResult {
+  const rawEntries = json["entries"];
+  const entries: Record<string, unknown>[] = [];
+  if (Array.isArray(rawEntries)) {
+    for (const entry of rawEntries) {
+      if (entry !== null && typeof entry === "object") entries.push(entry as Record<string, unknown>);
+    }
+  } else {
+    entries.push(json);
+  }
+
+  let sawLive = false;
+  for (const entry of entries) {
+    if (entry["is_live"] === true) {
+      sawLive = true;
+      continue;
+    }
+    const url = typeof entry["url"] === "string" ? entry["url"] : undefined;
+    if (url === undefined || !/^https?:\/\//i.test(url)) continue;
+    const protocol = typeof entry["protocol"] === "string" ? entry["protocol"] : "";
+    // HLS/DASH-плейлисты нельзя качать как обычный файл через fetch.
+    if (protocol.length > 0 && !/^https?$/i.test(protocol)) continue;
+
+    const id = typeof entry["id"] === "string" && entry["id"].length > 0 ? entry["id"] : undefined;
+    if (id === undefined) continue;
+    const title = typeof entry["title"] === "string" && entry["title"].length > 0 ? entry["title"] : id;
+    const durationSec =
+      typeof entry["duration"] === "number" && Number.isFinite(entry["duration"]) ? entry["duration"] : null;
+    const availableAtMs =
+      typeof entry["available_at"] === "number" && Number.isFinite(entry["available_at"])
+        ? entry["available_at"] * 1000
+        : null;
+    const filesize =
+      typeof entry["filesize"] === "number"
+        ? entry["filesize"]
+        : typeof entry["filesize_approx"] === "number"
+          ? entry["filesize_approx"]
+          : null;
+    const formatId = typeof entry["format_id"] === "string" ? entry["format_id"] : null;
+    const ext = typeof entry["ext"] === "string" && entry["ext"].length > 0 ? entry["ext"] : "bin";
+    const webpageUrl =
+      typeof entry["webpage_url"] === "string" && entry["webpage_url"].length > 0
+        ? entry["webpage_url"]
+        : `https://www.youtube.com/watch?v=${id}`;
+
+    const httpHeaders: Record<string, string> = {};
+    const rawHeaders = entry["http_headers"];
+    if (rawHeaders !== null && typeof rawHeaders === "object") {
+      for (const [key, value] of Object.entries(rawHeaders as Record<string, unknown>)) {
+        if (typeof value === "string") httpHeaders[key] = value;
+      }
+    }
+
+    return {
+      kind: "ok",
+      stream: {
+        id,
+        title,
+        durationSec,
+        webpageUrl,
+        formatId,
+        ext,
+        url,
+        httpHeaders,
+        availableAtMs,
+        filesize,
+      },
+    };
+  }
+
+  return sawLive ? { kind: "live" } : { kind: "empty" };
 }
 
 function toTrackInfo(entry: Record<string, unknown>): TrackInfo | null {
@@ -458,21 +616,244 @@ export function parseSingleVideo(json: Record<string, unknown>): ResolvedStream 
   };
 }
 
+async function extractOnce(
+  source: string,
+  candidate: PlayerCandidate,
+  timeoutMs: number,
+  playlistItem?: number,
+): Promise<ExtractionResult> {
+  const args = [...NO_LIVE_ARGS, "--dump-single-json", "-f", "bestaudio/best"];
+  if (playlistItem === undefined) args.push("--no-playlist");
+  else args.push("--playlist-items", String(playlistItem));
+  args.push(source);
+  const { code, stdout, stderr } = await runYtdlp(args, timeoutMs, "raw", candidate);
+  if (code !== 0 && code !== 101) throw new YtdlpError(classifyYtdlpError(stderr), stderr.trim());
+  if (stdout.trim().length === 0) {
+    if (skippedLive(stdout, stderr)) return { kind: "live" };
+    if (code === 0 && playlistItem === undefined) return { kind: "live" };
+    return { kind: "empty" };
+  }
+  return parseExtraction(parseJson(stdout));
+}
+
+async function extractFromSource(
+  source: string,
+  candidate: PlayerCandidate,
+  timeoutMs: number,
+): Promise<ExtractedStream> {
+  const searchMatch = /^ytsearch(\d+):([\s\S]+)$/.exec(source);
+  if (searchMatch === null) {
+    const result = await extractOnce(source, candidate, timeoutMs);
+    if (result.kind === "ok") return result.stream;
+    if (result.kind === "live") throw new YtdlpError("live", "прямые трансляции не поддерживаются");
+    throw new YtdlpError("unavailable", "yt-dlp не вернул ссылку на поток");
+  }
+
+  const limit = Math.min(10, Math.max(1, Number.parseInt(searchMatch[1] ?? "5", 10) || 5));
+  let sawLive = false;
+  for (let item = 1; item <= limit; item++) {
+    const result = await extractOnce(source, candidate, timeoutMs, item);
+    if (result.kind === "ok") return result.stream;
+    if (result.kind === "live") sawLive = true;
+  }
+  if (sawLive) throw new YtdlpError("live", "прямые трансляции не поддерживаются");
+  throw new YtdlpError("unavailable", "yt-dlp не нашёл подходящий трек");
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+const PROBE_RANGE_BYTES = 1024 * 1024;
+const PROBE_INTERVAL_MS = 250;
+const PROBE_TIMEOUT_MS = 1200;
+const AD_GRACE_MS = 2000;
+const MAX_AD_WAIT_MS = 15_000;
+
+interface ProbeResult {
+  readonly ok: boolean;
+  readonly rejected: boolean;
+  readonly reason: string;
+}
+
+function isRejectedStatus(status: number): boolean {
+  return status === 400 || status === 401 || status === 403;
+}
+
+async function probeStream(stream: ExtractedStream): Promise<ProbeResult> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
+  try {
+    const response = await fetch(stream.url, {
+      method: "GET",
+      headers: { ...stream.httpHeaders, Range: `bytes=0-${PROBE_RANGE_BYTES - 1}` },
+      redirect: "follow",
+      signal: controller.signal,
+    });
+    await response.body?.cancel().catch(() => undefined);
+    if (response.status === 200 || response.status === 206) {
+      return { ok: true, rejected: false, reason: "" };
+    }
+    return { ok: false, rejected: isRejectedStatus(response.status), reason: `HTTP ${response.status}` };
+  } catch (error) {
+    return { ok: false, rejected: false, reason: error instanceof Error ? error.message : String(error) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function waitForStream(stream: ExtractedStream, deadlineMs: number): Promise<ProbeResult> {
+  const now = Date.now();
+  const availableAt = stream.availableAtMs;
+  const waitUntil =
+    availableAt !== null && availableAt > now
+      ? Math.min(availableAt + AD_GRACE_MS, now + MAX_AD_WAIT_MS, deadlineMs)
+      : now;
+  let last: ProbeResult = { ok: false, rejected: false, reason: "поток не проверен" };
+  while (true) {
+    last = await probeStream(stream);
+    if (last.ok) return last;
+    const current = Date.now();
+    if (current >= waitUntil || current >= deadlineMs) {
+      const afterAvailability = availableAt === null || current >= availableAt;
+      return { ...last, rejected: last.rejected && afterAvailability };
+    }
+    await sleep(Math.min(PROBE_INTERVAL_MS, waitUntil - current));
+  }
+}
+
+class StreamHttpError extends YtdlpError {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super("network", message);
+  }
+}
+
+const DOWNLOAD_CHUNK_BYTES = 8 * 1024 * 1024;
+const DOWNLOAD_REQUEST_TIMEOUT_MS = 20_000;
+
+function parseContentRangeTotal(value: string | null): number | null {
+  if (value === null) return null;
+  const match = /^bytes\s+\d+-\d+\/(\d+|\*)$/i.exec(value.trim());
+  const raw = match?.[1];
+  if (raw === undefined || raw === "*") return null;
+  const total = Number.parseInt(raw, 10);
+  return Number.isFinite(total) && total > 0 ? total : null;
+}
+
+async function downloadStream(stream: ExtractedStream, cacheDir: string, timeoutMs: number): Promise<string> {
+  const safeId = stream.id.replace(/[^A-Za-z0-9_-]/g, "_");
+  const safeExt = stream.ext.replace(/[^A-Za-z0-9]/g, "") || "bin";
+  const finalPath = join(cacheDir, `${safeId}.${safeExt}`);
+  const partPath = `${finalPath}.${process.pid}.${Date.now()}.part`;
+  const deadline = Date.now() + timeoutMs;
+  let handle: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    handle = await open(partPath, "w");
+    let offset = 0;
+    let total: number | null = stream.filesize;
+
+    while (total === null || offset < total) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new YtdlpError("network", `скачивание не уложилось в ${timeoutMs} мс`);
+      const chunkEnd = offset + DOWNLOAD_CHUNK_BYTES - 1;
+      const controller = new AbortController();
+      const timer = setTimeout(
+        () => controller.abort(),
+        Math.min(remaining, DOWNLOAD_REQUEST_TIMEOUT_MS),
+      );
+      try {
+        // googlevideo отдаёт полный файл только при Range-запросе; обычный GET
+        // без Range может вернуть 200 и оборвать тело после первых ~128 КБ.
+        const response = await fetch(stream.url, {
+          method: "GET",
+          headers: { ...stream.httpHeaders, Range: `bytes=${offset}-${chunkEnd}` },
+          redirect: "follow",
+          signal: controller.signal,
+        });
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => undefined);
+          throw new StreamHttpError(response.status, `HTTP Error ${response.status}: ${response.statusText}`);
+        }
+        if (response.body === null) throw new YtdlpError("network", "пустой ответ потока");
+
+        const rangeTotal = parseContentRangeTotal(response.headers.get("content-range"));
+        if (rangeTotal !== null) total = rangeTotal;
+        if (response.status === 200) {
+          if (offset > 0) throw new YtdlpError("network", "сервер проигнорировал Range при докачке");
+          const length = Number.parseInt(response.headers.get("content-length") ?? "", 10);
+          if (Number.isFinite(length)) total = length;
+        }
+
+        let received = 0;
+        for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+          const buffer = Buffer.from(chunk);
+          await handle.write(buffer);
+          received += buffer.length;
+        }
+        if (received === 0) throw new YtdlpError("network", "поток не вернул данные");
+        offset += received;
+
+        if (response.status === 200) {
+          total = offset;
+        } else if (total === null) {
+          if (received < DOWNLOAD_CHUNK_BYTES) total = offset;
+          else if (response.headers.get("content-length") === null) total = offset;
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    await handle.close();
+    handle = null;
+    await rename(partPath, finalPath);
+    return finalPath;
+  } catch (error) {
+    if (handle !== null) await handle.close().catch(() => undefined);
+    await rm(partPath, { force: true }).catch(() => undefined);
+    if (error instanceof YtdlpError) throw error;
+    if (error instanceof Error && error.name === "AbortError") {
+      throw new YtdlpError("network", `скачивание не уложилось в ${timeoutMs} мс`);
+    }
+    throw new YtdlpError("network", error instanceof Error ? error.message : String(error));
+  }
+}
+
+function isRejectedText(text: string): boolean {
+  return /http error (?:400|401|403)\b|forbidden/i.test(text);
+}
+
+function isRejectedError(error: unknown): boolean {
+  if (error instanceof StreamHttpError) return isRejectedStatus(error.status);
+  if (error instanceof Error) return isRejectedText(error.message);
+  return false;
+}
+
+function toYtdlpError(error: unknown): YtdlpError {
+  if (error instanceof YtdlpError) return error;
+  return new YtdlpError("network", error instanceof Error ? error.message : String(error));
+}
+
+const TERMINAL_ERROR_KINDS: ReadonlySet<YtdlpErrorKind> = new Set(["unavailable", "auth", "age", "live"]);
+
 /**
- * Резолв одного трека в прямую ссылку на аудиопоток.
+ * Резолв одного трека в прямую ссылку на аудиопоток (без скачивания).
  * Ссылки YouTube на поток живут долго, но кэшировать их часами не стоит —
  * резолвим при воспроизведении и при предзагрузке следующего трека.
  */
 export async function resolveStream(webpageUrl: string, timeoutMs = 30_000): Promise<ResolvedStream> {
-  const { code, stdout, stderr } = await runYtdlp(
-    ["--no-playlist", "-f", "bestaudio/best", webpageUrl],
-    timeoutMs,
-  );
-  if (code !== 0) throw new YtdlpError(classifyYtdlpError(stderr), stderr.trim());
-  const parsed = parseSingleVideo(parseJson(stdout));
-  if (parsed === null) throw new YtdlpError("unavailable", "yt-dlp не вернул ссылку на поток");
-  if (parsed.isLive) throw new YtdlpError("live", "прямые трансляции не поддерживаются");
-  return parsed;
+  const result = await extractOnce(webpageUrl, DEFAULT_CANDIDATE, timeoutMs);
+  if (result.kind === "live") throw new YtdlpError("live", "прямые трансляции не поддерживаются");
+  if (result.kind === "empty") throw new YtdlpError("unavailable", "yt-dlp не вернул ссылку на поток");
+  const stream = result.stream;
+  return {
+    id: stream.id,
+    url: stream.url,
+    title: stream.title,
+    durationSec: stream.durationSec,
+    isLive: false,
+  };
 }
 
 /** Извлекает ID видео из ссылки YouTube (watch?v=, youtu.be/, shorts/). */
@@ -553,34 +934,17 @@ export class TrackCache {
 }
 
 /**
- * Скачивает трек в кэш и возвращает путь к файлу.
- *
- * Прямые ссылки googlevideo привязаны к IP и часто отказывают ffmpeg'у (403),
- * когда трафик к youtube.com и к CDN уходит через разные каналы (VPN/split-routing),
- * а встроенный загрузчик yt-dlp работает надёжнее — поэтому играем с локального файла.
+ * Скачивает трек в локальный кэш и возвращает путь к файлу.
+ * Файл затем играет ffmpeg; кэш и предзагрузка очереди дают мгновенный
+ * повторный старт и переходы без ожидания сети.
  */
 export async function downloadTrack(
   track: TrackInfo,
   cacheDir: string,
   timeoutMs = 180_000,
 ): Promise<string> {
-  await mkdir(cacheDir, { recursive: true });
-  const pattern = join(cacheDir, `${track.id}.%(ext)s`);
-  const { code, stdout, stderr } = await runYtdlp(
-    [...NO_LIVE_ARGS, "--no-playlist", "-f", "bestaudio/best", "-o", pattern, track.webpageUrl],
-    timeoutMs,
-    "raw",
-  );
-  if (code !== 0) throw new YtdlpError(classifyYtdlpError(stderr), stderr.trim());
-  const files = await readdir(cacheDir);
-  const downloaded = files.find((name) => name.startsWith(`${track.id}.`) && !name.endsWith(".part"));
-  if (downloaded === undefined) {
-    // Единственный match-filter — !is_live, поэтому пустой успешный результат
-    // означает, что трек (прямой эфир) был отфильтрован.
-    if (code === 0 || skippedLive(stdout, stderr)) throw new YtdlpError("live", "прямые трансляции не поддерживаются");
-    throw new YtdlpError("unknown", "файл трека не найден после загрузки");
-  }
-  return join(cacheDir, downloaded);
+  const downloaded = await downloadFromPool(track.webpageUrl, cacheDir, timeoutMs);
+  return downloaded.path;
 }
 
 /** Разбор вывода after_move-print «id|title|duration» (для тестов). */
@@ -610,55 +974,73 @@ export interface TrackWithMeta {
 }
 
 /**
- * Скачивает трек одним вызовом yt-dlp и сразу возвращает метаданные
- * (название/длительность): `--print after_move:...` печатает их после
- * завершения загрузки. Экономит второй вызов yt-dlp (~8–9 с) по сравнению
- * с resolveStream + downloadTrack.
+ * Скачивает трек через пул конфигураций YouTube и возвращает файл + метаданные.
  *
- * @param source ссылка на видео, либо «ytsearchN:запрос» (скачает первый не-live результат).
+ * Для каждого кандидата: извлечь URL без скачивания (`--dump-single-json`),
+ * проверить поток Range-запросом на 1 МБ (при рекламной паузе — опрашивать до
+ * available_at), затем скачать файл в кэш. Отклонённые с 403 кандидаты
+ * временно отключаются circuit breaker'ом, чтобы не тормозить следующие треки.
+ *
+ * @param source ссылка на видео, либо «ytsearchN:запрос» (первый не-live результат).
  */
 export async function downloadTrackWithMeta(
   source: string,
   cacheDir: string,
   timeoutMs = 180_000,
 ): Promise<TrackWithMeta> {
-  await mkdir(cacheDir, { recursive: true });
-  // Плейсхолдер %(id)s даёт имя ещё до распознавания видео; after_move-принт
-  // отдаёт реальные id/title/duration после загрузки.
-  const pattern = join(cacheDir, "%(id)s.%(ext)s");
-  const args = [
-    ...NO_LIVE_ARGS,
-    "--max-downloads",
-    "1",
-    "--no-playlist",
-    "-f",
-    "bestaudio/best",
-    "-o",
-    pattern,
-    "--print",
-    "after_move:%(id)s|%(title)s|%(duration)s",
-    source,
-  ];
-  const { code, stdout, stderr } = await runYtdlp(args, timeoutMs, "raw");
-  // --max-downloads завершает работу кодом 101 (DownloadCancelled) сразу после
-  // успешной загрузки первого трека — для нас это штатный успех.
-  if (code !== 0 && code !== 101) throw new YtdlpError(classifyYtdlpError(stderr), stderr.trim());
+  return downloadFromPool(source, cacheDir, timeoutMs);
+}
 
-  // after_move-строка — последняя непустая строка stdout (json-принтов нет в raw-режиме).
-  const lines = stdout.split("\n").filter((l) => l.trim().length > 0);
-  const meta = parseAfterMoveMeta(lines[lines.length - 1] ?? "");
-  if (meta === null) {
-    // --print переводит yt-dlp в quiet-режим, поэтому сообщение «does not pass
-    // filter» не печатается. Код 0 и пустой stdout при нашем единственном
-    // фильтре !is_live означают, что все кандидаты — прямые эфиры.
-    if (code === 0 || skippedLive(stdout, stderr)) throw new YtdlpError("live", "прямые трансляции не поддерживаются");
-    throw new YtdlpError("unknown", "yt-dlp не вернул метаданные после загрузки");
+async function downloadFromPool(source: string, cacheDir: string, timeoutMs: number): Promise<TrackWithMeta> {
+  await mkdir(cacheDir, { recursive: true });
+  const started = Date.now();
+  const deadline = started + timeoutMs;
+  let currentSource = source;
+  let lastError: YtdlpError | null = null;
+
+  for (const candidate of orderPlayerCandidates(started)) {
+    if (Date.now() >= deadline) {
+      lastError = new YtdlpError("network", `не удалось скачать трек за ${timeoutMs} мс`);
+      break;
+    }
+    const candidateStarted = Date.now();
+    try {
+      const stream = await extractFromSource(
+        currentSource,
+        candidate,
+        Math.min(Math.max(1, deadline - Date.now()), 45_000),
+      );
+      // Если это был поиск, дальше пробуем тот же найденный ролик, а не ищем заново.
+      currentSource = stream.webpageUrl;
+
+      const probe = await waitForStream(stream, deadline);
+      if (!probe.ok) {
+        if (probe.rejected) breaker.recordFailure(candidate.id, Date.now());
+        lastError = new YtdlpError("network", `поток ${candidate.id} недоступен: ${probe.reason}`);
+        console.warn(
+          `[ytdlp] ${candidate.id}: ${probe.reason}${probe.rejected ? " — кандидат временно отключён" : ""}`,
+        );
+        continue;
+      }
+
+      const path = await downloadStream(stream, cacheDir, Math.max(1, deadline - Date.now()));
+      breaker.recordSuccess(candidate.id);
+      console.log(
+        `[ytdlp] ${candidate.id}: ${stream.id} (${stream.formatId ?? "?"}) за ${Date.now() - started} мс`,
+      );
+      return { path, id: stream.id, title: stream.title, durationSec: stream.durationSec };
+    } catch (error) {
+      const ytdlpError = toYtdlpError(error);
+      if (isRejectedError(error)) breaker.recordFailure(candidate.id, Date.now());
+      lastError = ytdlpError;
+      console.warn(
+        `[ytdlp] ${candidate.id}: ошибка за ${Date.now() - candidateStarted} мс — ${ytdlpError.message.slice(-300)}`,
+      );
+      if (TERMINAL_ERROR_KINDS.has(ytdlpError.kind)) throw ytdlpError;
+    }
   }
 
-  const files = await readdir(cacheDir);
-  const downloaded = files.find((name) => name.startsWith(`${meta.id}.`) && !name.endsWith(".part"));
-  if (downloaded === undefined) throw new YtdlpError("unknown", "файл трека не найден после загрузки");
-  return { path: join(cacheDir, downloaded), ...meta };
+  throw lastError ?? new YtdlpError("unknown", "не удалось скачать трек");
 }
 
 /** Определяет, ссылка ли это на плейлист YouTube. */

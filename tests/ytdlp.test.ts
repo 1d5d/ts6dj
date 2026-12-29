@@ -1,12 +1,17 @@
 import { describe, expect, it } from "vitest";
 import {
+  CandidateBreaker,
   classifyYtdlpError,
   extractVideoId,
   isPlaylistUrl,
   isYouTubeUrl,
+  orderPlayerCandidates,
   parseAfterMoveMeta,
   parseEntryList,
+  parseExtraction,
   parseSingleVideo,
+  playerClientExtractorArg,
+  PLAYER_CANDIDATES,
 } from "../src/audio/ytdlp.js";
 import { formatDuration, scalePcmVolume } from "../src/audio/encoder.js";
 
@@ -107,6 +112,93 @@ describe("parseSingleVideo", () => {
 
   it("возвращает null без ссылки", () => {
     expect(parseSingleVideo({ title: "x" })).toBeNull();
+  });
+});
+
+describe("parseExtraction", () => {
+  it("разбирает поток, заголовки и available_at", () => {
+    const result = parseExtraction({
+      id: "abc",
+      title: "Песня",
+      duration: 200,
+      format_id: "251",
+      ext: "webm",
+      protocol: "https",
+      url: "https://media.example/audio.webm?pot=x",
+      http_headers: { "User-Agent": "UA", "X-Empty": 1 },
+      available_at: 1_700_000_000,
+      filesize: 12345,
+    });
+    expect(result.kind).toBe("ok");
+    if (result.kind !== "ok") return;
+    expect(result.stream).toMatchObject({
+      id: "abc",
+      title: "Песня",
+      durationSec: 200,
+      formatId: "251",
+      ext: "webm",
+      url: "https://media.example/audio.webm?pot=x",
+      httpHeaders: { "User-Agent": "UA" },
+      availableAtMs: 1_700_000_000_000,
+      filesize: 12345,
+    });
+  });
+
+  it("берёт первый entry из ответа поиска", () => {
+    const result = parseExtraction({
+      entries: [
+        { is_live: true, title: "Эфир" },
+        { id: "abc", title: "Трек", protocol: "https", url: "https://media.example/a.webm" },
+      ],
+    });
+    expect(result.kind).toBe("ok");
+    if (result.kind === "ok") expect(result.stream.id).toBe("abc");
+  });
+
+  it("опознаёт live, HLS и пустой ответ", () => {
+    expect(parseExtraction({ is_live: true, id: "abc" })).toEqual({ kind: "live" });
+    expect(
+      parseExtraction({ id: "abc", protocol: "m3u8_native", url: "https://media.example/master.m3u8" }),
+    ).toEqual({ kind: "empty" });
+    expect(parseExtraction({}).kind).toBe("empty");
+  });
+});
+
+describe("пул кандидатов и circuit breaker", () => {
+  it("ставит adctx-кандидата первым с нужными extractor-args", () => {
+    const first = PLAYER_CANDIDATES[0]!;
+    expect(first.id).toBe("tv_embedded_adctx");
+    expect(playerClientExtractorArg(first)).toBe(
+      "youtube:player_client=tv_embedded;use_ad_playback_context=true;fetch_pot=always",
+    );
+    expect(playerClientExtractorArg(PLAYER_CANDIDATES[3]!)).toBe(
+      "youtube:player_client=tv_samsung;fetch_pot=always",
+    );
+  });
+
+  it("исключает упавшего кандидата до истечения cooldown", () => {
+    const now = 1_000_000;
+    const state = new CandidateBreaker(15 * 60_000, 60 * 60_000);
+    const first = PLAYER_CANDIDATES[0]!;
+    state.recordFailure(first.id, now);
+    expect(state.isOpen(first.id, now + 14 * 60_000)).toBe(true);
+    expect(orderPlayerCandidates(now + 14 * 60_000, PLAYER_CANDIDATES, state)[0]!.id).not.toBe(first.id);
+    // После cooldown кандидат снова доступен как canary.
+    expect(state.isOpen(first.id, now + 15 * 60_000)).toBe(false);
+    expect(orderPlayerCandidates(now + 15 * 60_000, PLAYER_CANDIDATES, state)[0]!.id).toBe(first.id);
+  });
+
+  it("успех возвращает кандидата в начало пула, повторные 403 увеличивают cooldown", () => {
+    const state = new CandidateBreaker(15 * 60_000, 60 * 60_000);
+    const id = "tv_samsung_adctx";
+    state.recordFailure(id, 0);
+    expect(state.openUntil(id)).toBe(15 * 60_000);
+    state.recordFailure(id, 15 * 60_000);
+    expect(state.openUntil(id)).toBe(15 * 60_000 + 30 * 60_000);
+    state.recordFailure(id, 45 * 60_000);
+    expect(state.openUntil(id)).toBe(45 * 60_000 + 60 * 60_000);
+    state.recordSuccess(id);
+    expect(state.isOpen(id, 1_000_000)).toBe(false);
   });
 });
 

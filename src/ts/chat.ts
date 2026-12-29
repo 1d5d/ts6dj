@@ -144,8 +144,8 @@ async function handlePlay(deps: ChatRouterDeps, event: TextMessageEvent, argumen
       }
       return;
     }
-    // Одиночное видео: скачиваем одним вызовом yt-dlp (файл + метаданные),
-    // ~7 с. Сначала мгновенный ответ «качаю», финальный — по результату add.
+    // Одиночное видео: качаем через пул конфигураций YouTube (файл + метаданные).
+    // Сначала мгновенный ответ «качаю», финальный — по результату add.
     try {
       await reply(deps, event, ru.fetching());
       const withMeta = await downloadTrackWithMeta(argument, config.cacheDir);

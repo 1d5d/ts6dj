@@ -72,13 +72,13 @@ def serve() -> None:
     # Heavy import (~0.5-1 s) happens once per worker, not once per request.
     import yt_dlp
 
-    # yt-dlp разрешает use_ad_playback_context только mweb/web_music. С GVS
-    # PO-токеном (fetch_pot=always) этот запрос работает и для tv_samsung:
-    # YouTube не вставляет рекламу, а googlevideo отдаёт полный аудиопоток 251
-    # без 403 и без ожидания available_at.
+    # Пул конфигов в боте может запрашивать use_ad_playback_context для TV-
+    # клиентов, чтобы YouTube не вставлял рекламу и не было паузы available_at.
+    # Иногда YouTube отклоняет такие URL (403) — тогда бот откатывается на
+    # обычный клиент через circuit breaker.
     from yt_dlp.extractor.youtube import _base as youtube_base
 
-    for client in ("tv_samsung", "tv_embedded"):
+    for client in ("tv_samsung", "tv_embedded", "web_music"):
         config = youtube_base.INNERTUBE_CLIENTS.get(client)
         if isinstance(config, dict):
             config["SUPPORTS_AD_PLAYBACK_CONTEXT"] = True
