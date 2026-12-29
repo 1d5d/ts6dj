@@ -2,7 +2,7 @@ import { sendChannelMessage, sendPrivateMessage } from "@honeybbq/teamspeak";
 import type { Client } from "@honeybbq/teamspeak/client";
 import type { TextMessageEvent } from "@honeybbq/teamspeak";
 import type { Config } from "../config.js";
-import type { MusicController } from "../controller.js";
+import type { MusicController, PlayMode } from "../controller.js";
 import { SearchSessions } from "../queue/search.js";
 import {
   isPlaylistUrl,
@@ -47,6 +47,14 @@ export function parseCommand(prefix: string, raw: string): { command: string; ar
   return { command: rest.slice(0, spaceIndex).toLowerCase(), argument: rest.slice(spaceIndex + 1).trim() };
 }
 
+/** Разбирает опциональный режим в начале !play: «now» или «next». Чистая функция. */
+export function parsePlayMode(argument: string): { mode: PlayMode; query: string } {
+  const match = /^(now|next)(?:\s+|$)/i.exec(argument);
+  if (match === null) return { mode: "normal", query: argument };
+  const mode = match[1]!.toLowerCase() as "now" | "next";
+  return { mode, query: argument.slice(match[0].length).trim() };
+}
+
 /** Человекочитаемое описание ошибки yt-dlp. */
 function describeError(error: unknown): string {
   const e = error as YtdlpError;
@@ -81,9 +89,10 @@ async function addAndReport(
   nick: string,
   uid: string,
   cachedPath?: string,
+  mode: PlayMode = "normal",
 ): Promise<void> {
   try {
-    const result = await deps.controller.add(track, nick, uid, cachedPath);
+    const result = await deps.controller.add(track, nick, uid, cachedPath, mode);
     if (result.started) {
       // add() разрешается, когда кадры уже пошли — «играет» честно.
       await reply(deps, event, ru.nowPlaying(track.title, nick));
@@ -98,10 +107,11 @@ async function addAndReport(
 }
 
 /** Обрабатывает команду !play: номер поиска / ссылка / плейлист / текстовый запрос. */
-async function handlePlay(deps: ChatRouterDeps, event: TextMessageEvent, argument: string): Promise<void> {
+async function handlePlay(deps: ChatRouterDeps, event: TextMessageEvent, rawArgument: string): Promise<void> {
   const { config, controller, searches } = deps;
   const nick = event.invokerName;
   const uid = String(event.invokerUID);
+  const { mode, query: argument } = parsePlayMode(rawArgument);
 
   // 1. Выбор из результатов поиска: «!play 3».
   if (/^\d+$/.test(argument)) {
@@ -109,7 +119,7 @@ async function handlePlay(deps: ChatRouterDeps, event: TextMessageEvent, argumen
     const picked = searches.pick(uid, position);
     if (picked !== null) {
       await reply(deps, event, ru.fetchingTitle(picked.title));
-      await addAndReport(deps, event, picked, nick, uid);
+      await addAndReport(deps, event, picked, nick, uid, undefined, mode);
       return;
     }
     await reply(deps, event, searches.hasActive(uid) ? ru.errors.noTrackAtPosition(position, 0) : ru.searchExpired());
@@ -118,7 +128,8 @@ async function handlePlay(deps: ChatRouterDeps, event: TextMessageEvent, argumen
 
   // 2. Пустой аргумент.
   if (argument.length === 0) {
-    await reply(deps, event, ru.errors.emptyQuery(config.prefix, "play"));
+    const command = mode === "normal" ? "play" : `play ${mode}`;
+    await reply(deps, event, ru.errors.emptyQuery(config.prefix, command));
     return;
   }
 
@@ -133,9 +144,28 @@ async function handlePlay(deps: ChatRouterDeps, event: TextMessageEvent, argumen
           return;
         }
         const added: TrackInfo[] = [];
-        for (const track of tracks) {
-          const result = await controller.add(track, nick, uid);
-          if (result.started || result.position !== null) added.push(track);
+        if (mode === "next") {
+          // Вставляем в начало очереди в исходном порядке: сначала играющий трек
+          // (если плеер свободен), остальные — в обратном порядке через addFront.
+          if (controller.isIdle && tracks.length > 0) {
+            const first = await controller.add(tracks[0]!, nick, uid, undefined, "normal");
+            if (first.started || first.position !== null) added.push(tracks[0]!);
+            for (let i = tracks.length - 1; i >= 1; i--) {
+              const result = await controller.add(tracks[i]!, nick, uid, undefined, "next");
+              if (result.started || result.position !== null) added.push(tracks[i]!);
+            }
+          } else {
+            for (let i = tracks.length - 1; i >= 0; i--) {
+              const result = await controller.add(tracks[i]!, nick, uid, undefined, "next");
+              if (result.started || result.position !== null) added.push(tracks[i]!);
+            }
+          }
+        } else {
+          for (let i = 0; i < tracks.length; i++) {
+            const trackMode: PlayMode = mode === "now" && i === 0 ? "now" : "normal";
+            const result = await controller.add(tracks[i]!, nick, uid, undefined, trackMode);
+            if (result.started || result.position !== null) added.push(tracks[i]!);
+          }
         }
         await reply(deps, event, ru.playlistAdded(added.length, tracks.length - added.length));
       } catch (error) {
@@ -153,7 +183,7 @@ async function handlePlay(deps: ChatRouterDeps, event: TextMessageEvent, argumen
         title: withMeta.title,
         durationSec: withMeta.durationSec,
         webpageUrl: argument,
-      }, nick, uid, withMeta.path);
+      }, nick, uid, withMeta.path, mode);
     } catch (error) {
       await reply(deps, event, describeError(error));
     }
@@ -170,7 +200,7 @@ async function handlePlay(deps: ChatRouterDeps, event: TextMessageEvent, argumen
       title: withMeta.title,
       durationSec: withMeta.durationSec,
       webpageUrl: `https://www.youtube.com/watch?v=${withMeta.id}`,
-    }, nick, uid, withMeta.path);
+    }, nick, uid, withMeta.path, mode);
   } catch (error) {
     await reply(deps, event, describeError(error));
   }

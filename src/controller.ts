@@ -22,6 +22,9 @@ export interface AddResult {
   readonly position: number | null;
 }
 
+/** Как поставить трек: обычно (в конец), next — ближайшим в очереди, now — вместо текущего. */
+export type PlayMode = "normal" | "next" | "now";
+
 export type SkipAction = "next" | "stopped" | "nothing";
 
 export interface SkipResult {
@@ -143,26 +146,62 @@ export class MusicController {
     return this.player.currentState;
   }
 
+  /** Проигрыватель свободен (ничего не играет и не готовится к запуску). */
+  get isIdle(): boolean {
+    return this.player.currentState === "idle" && !this.loading;
+  }
+
   /**
    * Добавляет трек: если ничего не играет — запускает сразу, иначе в очередь.
    *
    * @param cachedPath путь к уже скачанному файлу (downloadTrackWithMeta),
    *        чтобы контроллер не запускал yt-dlp второй раз.
+   * @param mode normal — в конец очереди, next — ближайшим в очереди,
+   *        now — остановить текущий и сразу запустить этот трек.
    */
-  async add(track: TrackInfo, requestedBy: string, requestedByUID?: string, cachedPath?: string): Promise<AddResult> {
-    if (this.player.currentState === "idle" && !this.loading) {
+  async add(
+    track: TrackInfo,
+    requestedBy: string,
+    requestedByUID?: string,
+    cachedPath?: string,
+    mode: PlayMode = "normal",
+  ): Promise<AddResult> {
+    const idle = this.player.currentState === "idle" && !this.loading;
+
+    if (mode === "now" && !idle) {
+      // Прерываем текущий трек (и готовящийся старт): эпоха отменит устаревшие колбэки.
+      this.epoch++;
+      this.player.stop();
+      this.currentFile = null;
+      this.currentRequestedBy = null;
+      this.radioAnchorId = null;
+      const epoch = this.epoch;
+      this.loading = true;
+      this.currentRequestedBy = requestedBy;
+      try {
+        await this.startTrack(track, requestedBy, epoch, cachedPath);
+      } finally {
+        if (epoch === this.epoch) this.loading = false;
+      }
+      if (epoch === this.epoch) this.preloadNext(epoch);
+      return { started: true, position: null };
+    }
+
+    if (idle) {
       this.loading = true;
       this.currentRequestedBy = requestedBy;
       const epoch = this.epoch;
       try {
         await this.startTrack(track, requestedBy, epoch, cachedPath);
       } finally {
-        this.loading = false;
+        if (epoch === this.epoch) this.loading = false;
       }
       if (epoch === this.epoch) this.preloadNext(epoch);
       return { started: true, position: null };
     }
-    const position = this.queue.add({ track, requestedBy, requestedByUID });
+
+    const entry = { track, requestedBy, requestedByUID };
+    const position = mode === "next" ? this.queue.addFront(entry) : this.queue.add(entry);
     if (position !== null) this.preloadNext(this.epoch); // новый трек в очереди — качаем вперёд
     return { started: false, position };
   }

@@ -193,6 +193,29 @@ describe("chat: двухфазные ответы !play / !search", () => {
     expect(messages[3]).toContain("позиция 1");
   });
 
+  it("!play next ставит трек ближайшим в очереди, !play now заменяет текущий", async () => {
+    send("!play https://www.youtube.com/watch?v=first1");
+    await wait(META_DELAY_MS + 150);
+    send("!play https://www.youtube.com/watch?v=second");
+    await wait(META_DELAY_MS + 150);
+    send("!play next https://www.youtube.com/watch?v=priority");
+    await wait(META_DELAY_MS + 150);
+    expect(messages.at(-1)).toContain("в очереди");
+    expect(messages.at(-1)).toContain("позиция 1");
+    expect(controller.queueSnapshot().map((q) => q.track.id)).toEqual([
+      "https://www.youtube.com/watch?v=priority",
+      "https://www.youtube.com/watch?v=second",
+    ]);
+
+    send("!play now https://www.youtube.com/watch?v=urgent");
+    await wait(META_DELAY_MS + 150);
+    expect(messages.at(-1)).toContain("Сейчас играет");
+    expect(messages.at(-1)).toContain("urgent");
+    expect(controller.nowPlayingInfo?.track.title).toContain("urgent");
+    // Очередь сохраняется: priority и second остаются.
+    expect(controller.queueSnapshot()).toHaveLength(2);
+  });
+
   it("!search: «Ищу…» → список результатов", async () => {
     send("!search что-нибудь");
     await wait(10);

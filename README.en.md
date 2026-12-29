@@ -93,6 +93,8 @@ WantedBy=multi-user.target
 |---|---|
 | `!play <url>` | Play a YouTube track (or playlist) |
 | `!play <query>` | Search YouTube and play the first result |
+| `!play now <url \| query>` | Replace the current track and play immediately |
+| `!play next <url \| query>` | Put the track next in the queue (plays after the current one) |
 | `!search <query>` | Find 5 tracks, then `!play <number>` |
 | `!pause` / `!resume` | Pause / resume |
 | `!skip` | Next track |

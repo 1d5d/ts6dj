@@ -39,6 +39,22 @@ describe("Queue", () => {
     expect(queue.removeAt(0)).toBeNull();
   });
 
+  it("addFront ставит трек в начало очереди", () => {
+    const queue = new Queue(3);
+    queue.add({ track: track("a"), requestedBy: "x" });
+    queue.add({ track: track("b"), requestedBy: "x" });
+    expect(queue.addFront({ track: track("c"), requestedBy: "x" })).toBe(1);
+    expect(queue.snapshot().map((q) => q.track.id)).toEqual(["c", "a", "b"]);
+    expect(queue.takeNext()?.track.id).toBe("c");
+  });
+
+  it("addFront не добавляет сверх лимита", () => {
+    const queue = new Queue(1);
+    queue.add({ track: track("a"), requestedBy: "x" });
+    expect(queue.addFront({ track: track("b"), requestedBy: "x" })).toBeNull();
+    expect(queue.snapshot().map((q) => q.track.id)).toEqual(["a"]);
+  });
+
   it("clear очищает и возвращает число треков", () => {
     const queue = new Queue(10);
     queue.add({ track: track("a"), requestedBy: "x" });

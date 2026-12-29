@@ -35,6 +35,16 @@ export class Queue {
     return this.items.length;
   }
 
+  /**
+   * Добавляет трек в начало очереди (ближайшим к текущему).
+   * Возвращает позицию (1-based), либо null, если очередь полна.
+   */
+  addFront(item: QueuedTrack): number | null {
+    if (this.isFull) return null;
+    this.items.unshift(item);
+    return 1;
+  }
+
   /** Забирает следующий трек или null. */
   takeNext(): QueuedTrack | null {
     return this.items.shift() ?? null;

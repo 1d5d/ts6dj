@@ -215,6 +215,46 @@ describe("MusicController.skip", () => {
   });
 });
 
+describe("MusicController: режимы play now/next", () => {
+  it("next ставит трек ближайшим в очереди", async () => {
+    const { controller, events } = makeController();
+    await controller.add(track("a"), "юзер");
+    const normal = await controller.add(track("b"), "юзер");
+    expect(normal).toEqual({ started: false, position: 1 });
+    const next = await controller.add(track("c"), "юзер", undefined, undefined, "next");
+    expect(next).toEqual({ started: false, position: 1 });
+    expect(controller.queueSnapshot().map((q) => q.track.id)).toEqual(["c", "b"]);
+
+    expect(controller.skip()).toEqual({ action: "next", nextTitle: "Трек c" });
+    await wait(DOWNLOAD_DELAY_MS + 100);
+    expect(controller.skip()).toEqual({ action: "next", nextTitle: "Трек b" });
+    await wait(DOWNLOAD_DELAY_MS + 100);
+    expect(events.nowPlaying).toEqual(["Трек a", "Трек c", "Трек b"]);
+  });
+
+  it("now останавливает текущий трек и сразу запускает запрошенный", async () => {
+    const { controller, events } = makeController();
+    await controller.add(track("a"), "юзер");
+    await controller.add(track("b"), "юзер");
+    const result = await controller.add(track("c"), "юзер", undefined, undefined, "now");
+    expect(result).toEqual({ started: true, position: null });
+    expect(events.nowPlaying).toEqual(["Трек a", "Трек c"]);
+    expect(controller.nowPlayingInfo?.track.title).toBe("Трек c");
+    // Очередь не теряется: b остаётся следующей.
+    expect(controller.queueSnapshot().map((q) => q.track.id)).toEqual(["b"]);
+  });
+
+  it("now во время загрузки первого трека запускает только запрошенный", async () => {
+    const { controller, events } = makeController();
+    void controller.add(track("a"), "юзер");
+    await wait(10);
+    const result = await controller.add(track("c"), "юзер", undefined, undefined, "now");
+    expect(result).toEqual({ started: true, position: null });
+    await wait(DOWNLOAD_DELAY_MS + 100);
+    expect(events.nowPlaying).toEqual(["Трек c"]);
+  });
+});
+
 describe("MusicController.radio", () => {
   it("радио fallback: очередь опустела — рекомендации добавлены и играют", async () => {
     const { controller, events } = makeController({ radio: true });
