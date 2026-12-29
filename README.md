@@ -1,3 +1,5 @@
+[English](README.en.md) | **Русский**
+
 # ts6dj — музыкальный бот для TeamSpeak 6
 
 Бот подключается к серверу TeamSpeak 6 как клиент и играет музыку из YouTube

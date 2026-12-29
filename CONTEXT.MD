@@ -137,7 +137,7 @@ n-challenge с ~3–4 с до ~0.5 с на слабом CPU. Кэш лежит �
 - В репозитории нет адресов серверов, паролей и cookies; `deploy.sh` берёт
   хост из `TS6DJ_REMOTE_HOST` или `.remote-host`.
 - Не коммитьте реальные cookies и identity. Лицензия проекта — AGPL-3.0-only
-  (`LICENSE`, поле `license` в `package.json`).
+  (`LICENSE`, поле `license` в `package.json`). Английский README — `README.en.md`.
 
 ## Команды
 
