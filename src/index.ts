@@ -6,6 +6,7 @@ import { configurePlayerPool, prewarmYtdlp } from "./audio/ytdlp.js";
 import { loadConfig } from "./config.js";
 import { LogCapture } from "./admin/logcapture.js";
 import { startAdminServer, type AdminServer } from "./admin/server.js";
+import { applyTrackAvatar, clearBotAvatar } from "./ts/avatar.js";
 import { ru } from "./i18n/ru.js";
 import type { Client } from "@honeybbq/teamspeak/client";
 import { join } from "node:path";
@@ -78,19 +79,80 @@ async function main(): Promise<void> {
     }
   };
 
+  /** Аватар бота = превью текущего трека (тестовая фича). */
+  let avatarRunning = false;
+  let avatarWanted: string | null = null;
+  let avatarHasWanted = false;
+  let avatarLastKnown = false;
+  let avatarLastId: string | null = null;
+
+  const applyAvatar = async (c: Client, id: string | null): Promise<void> => {
+    if (id === null) {
+      const transport = await clearBotAvatar(c);
+      console.log(`[avatar] Аватар очищен (${transport})`);
+      return;
+    }
+    const result = await applyTrackAvatar(c, id);
+    if (result === null) {
+      const transport = await clearBotAvatar(c);
+      console.warn(`[avatar] Превью для ${id} не найдено — аватар очищен (${transport})`);
+      return;
+    }
+    console.log(
+      `[avatar] Аватар: ${id} · ${result.transport} · ${result.bytes} Б · md5 ${result.md5.slice(0, 8)}`,
+    );
+  };
+
+  const requestAvatar = (id: string | null): void => {
+    avatarWanted = id;
+    avatarHasWanted = true;
+    if (avatarRunning) return;
+    avatarRunning = true;
+    void (async () => {
+      try {
+        while (avatarHasWanted) {
+          const target = avatarWanted;
+          avatarHasWanted = false;
+          if (avatarLastKnown && avatarLastId === target) continue;
+          const c = client;
+          if (c === null) continue;
+          try {
+            await applyAvatar(c, target);
+            avatarLastId = target;
+            avatarLastKnown = true;
+          } catch (error) {
+            console.warn(
+              "[avatar] Не удалось обновить аватар:",
+              error instanceof Error ? error.message : String(error),
+            );
+          }
+        }
+      } finally {
+        avatarRunning = false;
+      }
+    })();
+  };
+
   const connected = async (c: Client, reconnected: boolean): Promise<void> => {
     client = c;
     tsConnected = true;
+    // После (пере)подключения применяем аватар заново: при первом коннекте
+    // очищаем возможный «хвост» от прошлого запуска, при реконнекте — вернём трек.
+    avatarLastKnown = false;
+    const currentId = controller?.nowPlayingInfo?.track.id;
+    requestAvatar(currentId !== undefined && currentId.length > 0 ? currentId : null);
     if (controller === null) {
       controller = new MusicController(
         {
           onNowPlaying: (track, requestedBy) => {
             console.log(`[player] ▶ ${track.title} (запросил ${requestedBy})`);
             void setStatus(track.title);
+            requestAvatar(track.id);
           },
           onQueueEmpty: () => {
             console.log("[player] Очередь пуста, тишина.");
             void setStatus(null);
+            requestAvatar(null);
           },
           onTrackFailed: (reason) => {
             console.warn(`[player] Трек не удался: ${reason}`);

@@ -271,6 +271,7 @@ export class MusicController {
     this.currentTrack = null;
     this.currentRequestedBy = null;
     this.radioAnchorId = null;
+    this.events.onQueueEmpty();
     return cleared;
   }
 
