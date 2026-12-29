@@ -1,0 +1,606 @@
+export const appCss = `
+:root { color-scheme: dark; --bg: #111418; --panel: #181c22; --border: #2a313c; --text: #e6e9ee; --muted: #8b93a1; --accent: #4f9cf9; --ok: #3fb950; --warn: #d29922; --bad: #f85149; }
+* { box-sizing: border-box; }
+body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.hidden { display: none !important; }
+.muted { color: var(--muted); }
+.error { color: var(--bad); min-height: 1.2em; margin: 8px 0 0; }
+.grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.login { min-height: 100vh; display: flex; align-items: center; justify-content: center; }
+.login form { width: 320px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 24px; display: flex; flex-direction: column; gap: 10px; }
+.login h1 { margin: 0; font-size: 22px; }
+input, select, button { font: inherit; color: var(--text); background: #0d1014; border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; }
+button { background: #232a34; cursor: pointer; }
+button:hover:not(:disabled) { border-color: var(--accent); }
+button:disabled { opacity: 0.45; cursor: default; }
+input[type="checkbox"] { width: 16px; height: 16px; padding: 0; }
+
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 12px 18px; background: var(--panel); border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 5; }
+header h1 { margin: 0; font-size: 18px; }
+.pill { padding: 2px 10px; border-radius: 999px; font-size: 12px; border: 1px solid var(--border); }
+.pill.ok { color: var(--ok); border-color: #2c5a33; }
+.pill.bad { color: var(--bad); border-color: #6b2a27; }
+.np { flex: 1; min-width: 200px; }
+.np-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.np-meta { color: var(--muted); font-size: 12px; }
+.transport { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.transport input[type="range"] { width: 110px; }
+.vol-label { width: 42px; color: var(--muted); font-size: 12px; }
+
+nav { display: flex; gap: 4px; padding: 10px 18px 0; border-bottom: 1px solid var(--border); background: var(--panel); }
+.tab-btn { border-bottom-left-radius: 0; border-bottom-right-radius: 0; border-bottom: none; background: transparent; padding: 8px 14px; }
+.tab-btn.active { background: var(--bg); border-color: var(--border); border-bottom: 1px solid var(--bg); margin-bottom: -1px; color: var(--accent); }
+
+main { padding: 18px; max-width: 1200px; margin: 0 auto; }
+section.tab { display: flex; flex-direction: column; gap: 16px; }
+.card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+.card h2 { margin: 0 0 10px; font-size: 15px; }
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+th { color: var(--muted); font-weight: 500; font-size: 12px; }
+.actions { white-space: nowrap; }
+.actions button { padding: 2px 8px; margin-right: 4px; }
+.disabled-row td { opacity: 0.55; }
+.test-cell { font-size: 12px; color: var(--muted); max-width: 280px; overflow-wrap: anywhere; }
+
+.search-row { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--border); }
+.search-row:last-child { border-bottom: none; }
+
+#logs { height: 60vh; overflow: auto; background: #0b0d10; border: 1px solid var(--border); border-radius: 8px; padding: 10px; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.log-line.warn { color: var(--warn); }
+.log-line.error { color: var(--bad); }
+.log-ts { color: var(--muted); }
+
+.status-grid { display: grid; grid-template-columns: max-content 1fr; gap: 8px 18px; }
+.status-grid .k { color: var(--muted); }
+.status-grid .v { overflow-wrap: anywhere; }
+`;
+
+export const appHtml = `<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ts6dj · админ-панель</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div id="login" class="login hidden">
+  <form id="login-form">
+    <h1>ts6dj</h1>
+    <p class="muted" style="margin:0">Вход в админ-панель</p>
+    <input id="login-user" autocomplete="username" placeholder="Логин" required>
+    <input id="login-pass" type="password" autocomplete="current-password" placeholder="Пароль" required>
+    <button type="submit">Войти</button>
+    <p id="login-error" class="error"></p>
+  </form>
+</div>
+
+<div id="app" class="hidden">
+  <header>
+    <h1>ts6dj</h1>
+    <span id="ts-status" class="pill bad">TeamSpeak: …</span>
+    <div class="np">
+      <div id="np-title" class="np-title">—</div>
+      <div id="np-meta" class="np-meta"></div>
+    </div>
+    <div class="transport">
+      <button id="btn-pause" title="Пауза">⏸</button>
+      <button id="btn-resume" title="Продолжить" class="hidden">▶</button>
+      <button id="btn-skip" title="Следующий">⏭</button>
+      <button id="btn-stop" title="Стоп и очистить очередь">⏹</button>
+      <input id="vol" type="range" min="0" max="150" step="1" title="Громкость">
+      <span id="vol-label" class="vol-label">—</span>
+      <label class="row" style="gap:4px"><input id="radio" type="checkbox"> радио</label>
+      <button id="logout-btn" title="Выйти">Выйти</button>
+    </div>
+  </header>
+
+  <nav>
+    <button class="tab-btn active" data-tab="queue">Очередь</button>
+    <button class="tab-btn" data-tab="logs">Логи</button>
+    <button class="tab-btn" data-tab="players">Конфигурации</button>
+    <button class="tab-btn" data-tab="status">Статус</button>
+  </nav>
+
+  <main>
+    <section id="tab-queue" class="tab">
+      <div class="card">
+        <h2>Добавить трек</h2>
+        <form id="add-form" class="row">
+          <input id="add-input" class="grow" placeholder="Ссылка YouTube, плейлист или запрос" required>
+          <select id="add-mode">
+            <option value="normal">В очередь</option>
+            <option value="next">Следующим</option>
+            <option value="now">Сейчас</option>
+          </select>
+          <button type="submit">Добавить</button>
+        </form>
+        <p id="add-status" class="muted" style="margin:8px 0 0"></p>
+      </div>
+      <div class="card">
+        <h2>Поиск</h2>
+        <form id="search-form" class="row">
+          <input id="search-input" class="grow" placeholder="Запрос для поиска на YouTube">
+          <button type="submit">Найти</button>
+        </form>
+        <p id="search-status" class="muted" style="margin:8px 0 0"></p>
+        <div id="search-results"></div>
+      </div>
+      <div class="card">
+        <h2>Очередь <span id="queue-count" class="muted"></span></h2>
+        <div class="row" style="margin-bottom:8px">
+          <button id="clear-queue">Очистить очередь</button>
+        </div>
+        <table>
+          <thead><tr><th>#</th><th>Трек</th><th>Длительность</th><th>Запросил</th><th></th></tr></thead>
+          <tbody id="queue-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="tab-logs" class="tab hidden">
+      <div class="card">
+        <div class="row" style="margin-bottom:10px">
+          <h2 style="margin:0" class="grow">Логи</h2>
+          <label class="row" style="gap:4px"><input id="log-follow" type="checkbox" checked> следовать</label>
+          <button id="log-refresh">Обновить</button>
+        </div>
+        <div id="logs"></div>
+      </div>
+    </section>
+
+    <section id="tab-players" class="tab hidden">
+      <div class="card">
+        <h2>Пул конфигураций YouTube</h2>
+        <div class="row" style="margin-bottom:10px">
+          <button id="players-reset-all">Сбросить все breaker</button>
+          <button id="players-refresh">Обновить</button>
+        </div>
+        <table>
+          <thead><tr><th>Кандидат</th><th>Клиент</th><th>adctx</th><th>Вкл</th><th>Breaker</th><th>Действия</th><th>Тест</th></tr></thead>
+          <tbody id="players-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="tab-status" class="tab hidden">
+      <div class="card">
+        <h2>Статус</h2>
+        <div id="status-grid" class="status-grid"></div>
+      </div>
+      <div class="card">
+        <h2>Обслуживание</h2>
+        <div class="row">
+          <button id="cache-clear">Очистить кэш треков</button>
+          <button id="restart-btn">Перезапустить бота</button>
+        </div>
+        <p id="maintenance-status" class="muted" style="margin:8px 0 0"></p>
+      </div>
+    </section>
+  </main>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>
+`;
+
+export const appJs = `'use strict';
+(function () {
+  var state = {
+    data: null,
+    tab: 'queue',
+    searchResults: [],
+    logs: [],
+    lastLogId: 0,
+    sse: null,
+    players: [],
+    testTasks: {},
+    timer: null
+  };
+  function $(id) { return document.getElementById(id); }
+  function esc(v) {
+    return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  function fmtDuration(sec) {
+    if (sec == null || !isFinite(sec)) return '?:??';
+    sec = Math.max(0, Math.floor(sec));
+    var h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+    var tail = (s < 10 ? '0' : '') + s;
+    if (h > 0) return h + ':' + (m < 10 ? '0' : '') + m + ':' + tail;
+    return m + ':' + tail;
+  }
+  function fmtBytes(n) {
+    if (n == null) return '—';
+    var units = ['Б', 'КБ', 'МБ', 'ГБ'];
+    var i = 0, v = n;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+    return (i === 0 ? v : v.toFixed(1)) + ' ' + units[i];
+  }
+  function fmtUptime(sec) {
+    var d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60);
+    return (d > 0 ? d + ' д ' : '') + (h > 0 ? h + ' ч ' : '') + m + ' мин';
+  }
+
+  function api(method, path, body) {
+    var opts = { method: method, headers: {} };
+    if (method !== 'GET') {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.headers['X-Requested-With'] = 'ts6dj-admin';
+    }
+    if (body !== undefined) opts.body = JSON.stringify(body);
+    return fetch(path, opts).then(function (res) {
+      if (res.status === 401) { showLogin(); throw new Error('unauthorized'); }
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+        return data;
+      });
+    });
+  }
+
+  function showLogin() {
+    stopSse();
+    $('app').classList.add('hidden');
+    $('login').classList.remove('hidden');
+  }
+  function showApp() {
+    $('login').classList.add('hidden');
+    $('app').classList.remove('hidden');
+  }
+
+  // ---------- Состояние / шапка ----------
+  function refresh() {
+    return api('GET', '/api/state').then(function (data) {
+      state.data = data;
+      renderHeader();
+      renderQueue();
+      renderStatus();
+    }).catch(function () {});
+  }
+  function renderHeader() {
+    var d = state.data;
+    if (!d) return;
+    var status = $('ts-status');
+    status.textContent = d.connected ? 'TeamSpeak: подключён' : 'TeamSpeak: нет связи';
+    status.className = 'pill ' + (d.connected ? 'ok' : 'bad');
+    var np = d.nowPlaying;
+    if (np) {
+      $('np-title').textContent = np.title;
+      $('np-meta').textContent = (np.positionLabel || '') + ' · запросил ' + np.requestedBy;
+    } else {
+      $('np-title').textContent = d.state === 'loading' ? 'Загрузка…' : 'Ничего не играет';
+      $('np-meta').textContent = d.state ? ('состояние: ' + d.state) : 'бот не подключён';
+    }
+    $('vol').max = d.volumeMax;
+    $('vol').value = d.volume == null ? 0 : d.volume;
+    $('vol-label').textContent = d.volume == null ? '—' : d.volume + '%';
+    $('radio').checked = !!d.radioEnabled;
+    $('radio').disabled = d.radioEnabled == null;
+    $('btn-pause').classList.toggle('hidden', d.state === 'paused');
+    $('btn-resume').classList.toggle('hidden', d.state !== 'paused');
+  }
+  function control(body, after) {
+    return api('POST', '/api/player', body).then(function () { return refresh(); }).then(function () { if (after) after(); }).catch(function (err) { alert(err.message); });
+  }
+
+  // ---------- Очередь ----------
+  function renderQueue() {
+    var d = state.data;
+    if (!d) return;
+    $('queue-count').textContent = d.queue.length + ' / ' + d.queueMax;
+    $('clear-queue').disabled = d.queue.length === 0;
+    if (d.queue.length === 0) {
+      $('queue-body').innerHTML = '<tr><td colspan="5" class="muted">Очередь пуста</td></tr>';
+      return;
+    }
+    $('queue-body').innerHTML = d.queue.map(function (q) {
+      var title = q.webpageUrl
+        ? '<a href="' + esc(q.webpageUrl) + '" target="_blank" rel="noopener">' + esc(q.title) + '</a>'
+        : esc(q.title);
+      return '<tr><td>' + q.position + '</td><td>' + title + '</td><td>' + fmtDuration(q.durationSec) + '</td><td>' + esc(q.requestedBy) + '</td>' +
+        '<td class="actions">' +
+        '<button data-act="up" data-pos="' + q.position + '" title="Выше"' + (q.position <= 1 ? ' disabled' : '') + '>↑</button>' +
+        '<button data-act="down" data-pos="' + q.position + '" title="Ниже"' + (q.position >= d.queue.length ? ' disabled' : '') + '>↓</button>' +
+        '<button data-act="remove" data-pos="' + q.position + '" title="Удалить">✕</button>' +
+        '</td></tr>';
+    }).join('');
+  }
+  $('queue-body').addEventListener('click', function (ev) {
+    var btn = ev.target.closest('button[data-act]');
+    if (!btn) return;
+    var act = btn.getAttribute('data-act');
+    var pos = parseInt(btn.getAttribute('data-pos'), 10);
+    var req;
+    if (act === 'up') req = api('POST', '/api/queue/move', { from: pos, to: pos - 1 });
+    else if (act === 'down') req = api('POST', '/api/queue/move', { from: pos, to: pos + 1 });
+    else req = api('POST', '/api/queue/remove', { position: pos });
+    req.then(refresh).catch(function (err) { alert(err.message); });
+  });
+  $('clear-queue').addEventListener('click', function () {
+    if (!confirm('Очистить очередь? Текущий трек продолжится.')) return;
+    api('POST', '/api/queue/clear').then(refresh).catch(function (err) { alert(err.message); });
+  });
+  $('add-form').addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var input = $('add-input');
+    var source = input.value.trim();
+    if (!source) return;
+    var mode = $('add-mode').value;
+    $('add-status').textContent = 'Добавляю… (скачивание может занять несколько секунд)';
+    api('POST', '/api/queue/add', { source: source, mode: mode }).then(function (res) {
+      $('add-status').textContent = 'Добавлено треков: ' + (res.added || 0) + (res.started ? ' (запущен первый)' : '') + (res.skipped ? ' · не поместилось: ' + res.skipped : '');
+      input.value = '';
+      return refresh();
+    }).catch(function (err) { $('add-status').textContent = 'Ошибка: ' + err.message; });
+  });
+
+  function renderSearch() {
+    if (state.searchResults.length === 0) { $('search-results').innerHTML = ''; return; }
+    $('search-results').innerHTML = state.searchResults.map(function (t, i) {
+      return '<div class="search-row"><span class="grow">' + esc(t.title) + ' <span class="muted">[' + fmtDuration(t.durationSec) + ']</span></span>' +
+        '<button data-sact="normal" data-i="' + i + '">В очередь</button>' +
+        '<button data-sact="next" data-i="' + i + '">Следующим</button>' +
+        '<button data-sact="now" data-i="' + i + '">Сейчас</button></div>';
+    }).join('');
+  }
+  $('search-form').addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var q = $('search-input').value.trim();
+    if (!q) return;
+    $('search-status').textContent = 'Ищу…';
+    api('GET', '/api/search?q=' + encodeURIComponent(q)).then(function (data) {
+      state.searchResults = data.results || [];
+      $('search-status').textContent = state.searchResults.length === 0 ? 'Ничего не найдено' : 'Результаты:';
+      renderSearch();
+    }).catch(function (err) { $('search-status').textContent = 'Ошибка: ' + err.message; });
+  });
+  $('search-results').addEventListener('click', function (ev) {
+    var btn = ev.target.closest('button[data-sact]');
+    if (!btn) return;
+    var track = state.searchResults[parseInt(btn.getAttribute('data-i'), 10)];
+    if (!track) return;
+    var mode = btn.getAttribute('data-sact');
+    btn.disabled = true;
+    api('POST', '/api/queue/add', { track: track, mode: mode }).then(function () {
+      $('search-status').textContent = 'Добавлено: ' + track.title;
+      return refresh();
+    }).catch(function (err) { $('search-status').textContent = 'Ошибка: ' + err.message; }).finally(function () { btn.disabled = false; });
+  });
+
+  // ---------- Логи ----------
+  function renderLogs() {
+    var el = $('logs');
+    el.innerHTML = state.logs.map(function (l) {
+      return '<div class="log-line ' + esc(l.level) + '"><span class="log-ts">' + esc(String(l.ts).slice(11, 19)) + '</span> ' + esc(l.text) + '</div>';
+    }).join('');
+    if ($('log-follow').checked) el.scrollTop = el.scrollHeight;
+  }
+  function stopSse() {
+    if (state.sse) { state.sse.close(); state.sse = null; }
+  }
+  function openSse() {
+    stopSse();
+    var es = new EventSource('/api/logs/stream?since=' + state.lastLogId);
+    es.onmessage = function (ev) {
+      try {
+        var line = JSON.parse(ev.data);
+        state.logs.push(line);
+        if (state.logs.length > 2000) state.logs.splice(0, state.logs.length - 2000);
+        state.lastLogId = line.id;
+        renderLogs();
+      } catch (e) { /* ignore malformed */ }
+    };
+    state.sse = es;
+  }
+  function loadLogs() {
+    api('GET', '/api/logs').then(function (data) {
+      state.logs = data.lines || [];
+      state.lastLogId = data.nextId || 0;
+      renderLogs();
+      openSse();
+    }).catch(function () {});
+  }
+  $('log-refresh').addEventListener('click', loadLogs);
+
+  // ---------- Пул конфигураций ----------
+  function renderPlayers() {
+    if (state.players.length === 0) {
+      $('players-body').innerHTML = '<tr><td colspan="7" class="muted">Загрузка…</td></tr>';
+      return;
+    }
+    $('players-body').innerHTML = state.players.map(function (p, i) {
+      var breaker = p.open
+        ? 'открыт до ' + new Date(p.openUntil).toLocaleTimeString('ru-RU')
+        : (p.failures > 0 ? 'отказов: ' + p.failures : 'ok');
+      return '<tr class="' + (p.enabled ? '' : 'disabled-row') + '">' +
+        '<td><b>' + esc(p.id) + '</b></td>' +
+        '<td>' + esc(p.client) + '</td>' +
+        '<td>' + (p.adPlaybackContext ? 'да' : 'нет') + '</td>' +
+        '<td><input type="checkbox" data-pact="toggle" data-id="' + esc(p.id) + '"' + (p.enabled ? ' checked' : '') + '></td>' +
+        '<td>' + esc(breaker) + '</td>' +
+        '<td class="actions">' +
+        '<button data-pact="up" data-id="' + esc(p.id) + '"' + (i === 0 ? ' disabled' : '') + '>↑</button>' +
+        '<button data-pact="down" data-id="' + esc(p.id) + '"' + (i === state.players.length - 1 ? ' disabled' : '') + '>↓</button>' +
+        '<button data-pact="reset" data-id="' + esc(p.id) + '">Сброс</button>' +
+        '<button data-pact="test" data-id="' + esc(p.id) + '">Тест</button>' +
+        '</td>' +
+        '<td class="test-cell">' + esc(state.testTasks[p.id] || '') + '</td>' +
+        '</tr>';
+    }).join('');
+  }
+  function loadPlayers() {
+    return api('GET', '/api/players').then(function (data) {
+      state.players = data.candidates || [];
+      renderPlayers();
+    }).catch(function () {});
+  }
+  function pollTest(id, taskId) {
+    api('GET', '/api/players/test/' + encodeURIComponent(taskId)).then(function (data) {
+      if (data.status === 'running') {
+        setTimeout(function () { pollTest(id, taskId); }, 500);
+        return;
+      }
+      var r = data.result || {};
+      state.testTasks[id] = (r.ok ? 'OK' : 'ошибка') + ' · ' + r.ms + ' мс · ' + (r.detail || '');
+      renderPlayers();
+    }).catch(function (err) {
+      state.testTasks[id] = 'ошибка: ' + err.message;
+      renderPlayers();
+    });
+  }
+  $('players-body').addEventListener('click', function (ev) {
+    var el = ev.target.closest('[data-pact]');
+    if (!el) return;
+    var act = el.getAttribute('data-pact');
+    var id = el.getAttribute('data-id');
+    if (act === 'toggle') {
+      var enabled = el.checked;
+      api('POST', '/api/players', { action: 'toggle', id: id, enabled: enabled }).then(function (data) {
+        state.players = data.candidates || [];
+        renderPlayers();
+      }).catch(function (err) { alert(err.message); loadPlayers(); });
+    } else if (act === 'reset') {
+      api('POST', '/api/players', { action: 'reset', id: id }).then(function (data) {
+        state.players = data.candidates || [];
+        renderPlayers();
+      }).catch(function (err) { alert(err.message); });
+    } else if (act === 'test') {
+      state.testTasks[id] = 'тест…';
+      renderPlayers();
+      api('POST', '/api/players', { action: 'test', id: id }).then(function (data) {
+        pollTest(id, data.taskId);
+      }).catch(function (err) { state.testTasks[id] = 'ошибка: ' + err.message; renderPlayers(); });
+    } else if (act === 'up' || act === 'down') {
+      var ids = state.players.map(function (p) { return p.id; });
+      var index = ids.indexOf(id);
+      var other = act === 'up' ? index - 1 : index + 1;
+      if (index < 0 || other < 0 || other >= ids.length) return;
+      var tmp = ids[index]; ids[index] = ids[other]; ids[other] = tmp;
+      api('POST', '/api/players', { action: 'order', ids: ids }).then(function (data) {
+        state.players = data.candidates || [];
+        renderPlayers();
+      }).catch(function (err) { alert(err.message); });
+    }
+  });
+  $('players-refresh').addEventListener('click', loadPlayers);
+  $('players-reset-all').addEventListener('click', function () {
+    api('POST', '/api/players', { action: 'reset' }).then(function (data) {
+      state.players = data.candidates || [];
+      renderPlayers();
+    }).catch(function (err) { alert(err.message); });
+  });
+
+  // ---------- Статус / обслуживание ----------
+  function renderStatus() {
+    var d = state.data;
+    if (!d) return;
+    var rows = [
+      ['TeamSpeak', d.ts.host + ' · канал «' + d.ts.channel + '» · ник ' + d.ts.nickname],
+      ['Подключение', d.connected ? 'подключён' : 'нет связи'],
+      ['Uptime', fmtUptime(d.uptimeSec)],
+      ['Плеер', d.state || '—'],
+      ['Громкость', d.volume == null ? '—' : d.volume + '% (макс ' + d.volumeMax + '%)'],
+      ['Радио', d.radioEnabled == null ? '—' : (d.radioEnabled ? 'включено' : 'выключено')],
+      ['Кэш треков', d.cache ? (d.cache.files + ' файлов · ' + fmtBytes(d.cache.bytes) + ' из ' + fmtBytes(d.cache.maxBytes)) : '—'],
+      ['Воркеры yt-dlp', d.ytdlp.workers.alive + '/' + d.ytdlp.workers.size + ' запущено · ' + d.ytdlp.workers.busy + ' занято · ' + d.ytdlp.workers.queued + ' в очереди'],
+      ['Cookies yt-dlp', d.ytdlp.cookies ? 'заданы' : 'не заданы'],
+      ['PO provider', d.ytdlp.potBaseUrl || '—'],
+      ['Логи', d.log.buffered + ' строк в буфере' + (d.log.file ? ' · файл: ' + d.log.file : ' · файл не задан')]
+    ];
+    $('status-grid').innerHTML = rows.map(function (r) {
+      return '<div class="k">' + esc(r[0]) + '</div><div class="v">' + esc(r[1]) + '</div>';
+    }).join('');
+    $('cache-clear').disabled = !d.cache;
+  }
+  $('cache-clear').addEventListener('click', function () {
+    if (!confirm('Очистить кэш треков? Текущий трек не будет удалён.')) return;
+    api('POST', '/api/cache/clear').then(function (res) {
+      $('maintenance-status').textContent = 'Удалено файлов: ' + res.removed + ', освобождено ' + fmtBytes(res.freedBytes);
+      return refresh();
+    }).catch(function (err) { $('maintenance-status').textContent = 'Ошибка: ' + err.message; });
+  });
+  $('restart-btn').addEventListener('click', function () {
+    if (!confirm('Перезапустить бота? Процесс завершится; если он запущен в Docker с restart-политикой, контейнер поднимется заново.')) return;
+    api('POST', '/api/bot/restart').then(function () {
+      $('maintenance-status').textContent = 'Перезапуск…';
+    }).catch(function (err) { $('maintenance-status').textContent = 'Ошибка: ' + err.message; });
+  });
+
+  // ---------- Табы ----------
+  function switchTab(tab) {
+    state.tab = tab;
+    Array.prototype.forEach.call(document.querySelectorAll('.tab-btn'), function (b) {
+      b.classList.toggle('active', b.getAttribute('data-tab') === tab);
+    });
+    Array.prototype.forEach.call(document.querySelectorAll('section.tab'), function (p) {
+      p.classList.toggle('hidden', p.id !== 'tab-' + tab);
+    });
+    if (tab === 'logs') loadLogs(); else stopSse();
+    if (tab === 'players') loadPlayers();
+    refresh();
+  }
+  Array.prototype.forEach.call(document.querySelectorAll('.tab-btn'), function (btn) {
+    btn.addEventListener('click', function () { switchTab(btn.getAttribute('data-tab')); });
+  });
+
+  // ---------- Привязки ----------
+  $('login-form').addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    $('login-error').textContent = '';
+    fetch('/api/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'ts6dj-admin' },
+      body: JSON.stringify({ user: $('login-user').value, password: $('login-pass').value })
+    }).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+      });
+    }).then(function () {
+      $('login-pass').value = '';
+      showApp();
+      refresh();
+      if (state.tab === 'logs') loadLogs();
+      if (state.tab === 'players') loadPlayers();
+    }).catch(function (err) { $('login-error').textContent = err.message; });
+  });
+  $('logout-btn').addEventListener('click', function () {
+    api('POST', '/api/logout').catch(function () {}).then(showLogin);
+  });
+  $('btn-pause').addEventListener('click', function () { control({ action: 'pause' }); });
+  $('btn-resume').addEventListener('click', function () { control({ action: 'resume' }); });
+  $('btn-skip').addEventListener('click', function () { control({ action: 'skip' }); });
+  $('btn-stop').addEventListener('click', function () {
+    if (!confirm('Остановить воспроизведение и очистить очередь?')) return;
+    control({ action: 'stop' });
+  });
+  $('vol').addEventListener('input', function () {
+    $('vol-label').textContent = $('vol').value + '%';
+  });
+  $('vol').addEventListener('change', function () {
+    control({ volume: parseInt($('vol').value, 10) });
+  });
+  $('radio').addEventListener('change', function () {
+    control({ radio: $('radio').checked });
+  });
+
+  // ---------- Старт ----------
+  showLogin();
+  api('GET', '/api/state').then(function (data) {
+    state.data = data;
+    showApp();
+    renderHeader();
+    renderQueue();
+    renderStatus();
+    state.timer = setInterval(function () {
+      if (document.hidden) return;
+      refresh();
+    }, 3000);
+  }).catch(function () {});
+})();
+`;

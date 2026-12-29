@@ -11,18 +11,30 @@ services:
     env_file: .env
     depends_on:
       - bgutil-provider
+    ports:
+      # Админ-панель. По умолчанию доступна только на localhost хоста; чтобы
+      # открыть наружу, задайте в .env ADMIN_PUBLISH=0.0.0.0:8080 (обязательно
+      # с HTTPS или за reverse-proxy).
+      - "${ADMIN_PUBLISH:-127.0.0.1:8080}:${ADMIN_PORT:-8080}"
     volumes:
-      # Здесь живёт identity бота и кэш треков (не теряйте identity — иначе бот станет «новым» клиентом)
+      # Здесь живёт identity бота, кэш треков, admin-state.json и bot.log
+      # (не теряйте identity — иначе бот станет «новым» клиентом)
       - ts6dj-data:/app/data
       # Кэш yt-dlp (JS плееры, решатели) — не перекачивать после рестарта
       - yt-dlp-cache:/home/bot/.cache/yt-dlp
       # Cookies для yt-dlp (yt-dlp обновляет файл после запросов — БЕЗ :ro)
       - ./cookies.txt:/app/cookies.txt
+      # Для HTTPS панели положите fullchain.pem/privkey.pem в ./certs и раскомментируйте:
+      # - ./certs:/app/certs:ro
     environment:
       - DATA_DIR=/app/data
       - YT_DLP_COOKIES=/app/cookies.txt
       # Сервер PO-токенов (bgutil): плагин yt-dlp забирает токены отсюда
       - YT_DLP_POT_BASE_URL=http://bgutil-provider:4416
+      # Внутри контейнера панель слушает 0.0.0.0 (иначе проброс порта не работает);
+      # доступ снаружи управляется ADMIN_PUBLISH выше.
+      - ADMIN_BIND=0.0.0.0
+      - LOG_FILE=${LOG_FILE:-/app/data/bot.log}
 
   # Генератор PO Token (Proof of Origin) для YouTube/BotGuard.
   # С токенами yt-dlp не запускает JS-решатель на каждый трек: холодный старт ~2-3 с вместо ~9 с.

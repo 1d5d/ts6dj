@@ -33,6 +33,7 @@ RSYNC_EXCLUDES=(
   --exclude cookies.txt
   --exclude .env
   --exclude .remote-host
+  --exclude plans
 )
 
 remote() { ssh -o BatchMode=yes "$HOST" "$@"; }

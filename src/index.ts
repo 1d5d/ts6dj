@@ -2,19 +2,57 @@ import { handleChatMessage, type ChatRouterDeps } from "./ts/chat.js";
 import { connectBot } from "./ts/connection.js";
 import { SearchSessions } from "./queue/search.js";
 import { MusicController } from "./controller.js";
-import { prewarmYtdlp } from "./audio/ytdlp.js";
+import { configurePlayerPool, prewarmYtdlp } from "./audio/ytdlp.js";
 import { loadConfig } from "./config.js";
+import { LogCapture } from "./admin/logcapture.js";
+import { startAdminServer, type AdminServer } from "./admin/server.js";
 import { ru } from "./i18n/ru.js";
 import type { Client } from "@honeybbq/teamspeak/client";
+import { join } from "node:path";
 
 async function main(): Promise<void> {
   const config = loadConfig();
-  // Поднимаем тёплый yt-dlp воркер заранее, чтобы импорт Python не попадал
-  // в задержку первого запроса.
-  prewarmYtdlp();
   const searches = new SearchSessions();
   let controller: MusicController | null = null;
   let client: Client | null = null;
+  let tsConnected = false;
+  let admin: AdminServer | null = null;
+
+  // Рантайм-настройки пула конфигураций YouTube (порядок/выключенные кандидаты).
+  configurePlayerPool(join(config.dataDir, "admin-state.json"));
+
+  const shutdown = (signal: string): void => {
+    console.log(`\n[ts6dj] Получен ${signal}, останавливаюсь...`);
+    controller?.stopAll();
+    const closeAdmin = admin?.close() ?? Promise.resolve();
+    const disconnect = client?.disconnect().catch(() => undefined) ?? Promise.resolve();
+    void Promise.allSettled([closeAdmin, disconnect]).finally(() => process.exit(0));
+  };
+  process.on("SIGINT", () => shutdown("SIGINT"));
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
+
+  // Админ-панель (включается, только если заданы ADMIN_USER и ADMIN_PASSWORD).
+  if (config.adminEnabled) {
+    const capture = new LogCapture({ maxLines: 2000, file: config.logFile });
+    capture.install();
+    try {
+      admin = await startAdminServer({
+        config,
+        capture,
+        getController: () => controller,
+        isTsConnected: () => tsConnected,
+        onRestart: () => shutdown("RESTART"),
+      });
+    } catch (error) {
+      console.error("[admin] Не удалось запустить панель:", (error as Error).message);
+    }
+  } else {
+    console.log("[admin] Панель выключена (не заданы ADMIN_USER/ADMIN_PASSWORD)");
+  }
+
+  // Поднимаем тёплый yt-dlp воркер заранее, чтобы импорт Python не попадал
+  // в задержку первого запроса.
+  prewarmYtdlp();
 
   // Очищаем кэш треков от прошлого запуска (файлы с .part могли остаться).
   const { mkdirSync, readdirSync, rmSync } = await import("node:fs");
@@ -42,6 +80,7 @@ async function main(): Promise<void> {
 
   const connected = async (c: Client, reconnected: boolean): Promise<void> => {
     client = c;
+    tsConnected = true;
     if (controller === null) {
       controller = new MusicController(
         {
@@ -115,22 +154,14 @@ async function main(): Promise<void> {
   console.log(`[ts6dj] Подключаюсь к ${config.host}, канал «${config.channel}»...`);
   await connectBot({
     config,
-    onConnected: (c, reconnected) => void connected(c, reconnected),
+    onConnected: (c, reconnected) => {
+      void connected(c, reconnected);
+    },
     onDisconnected: (willReconnect) => {
+      tsConnected = false;
       if (!willReconnect) process.exitCode = 1;
     },
   });
-
-  const shutdown = (signal: string): void => {
-    console.log(`\n[ts6dj] Получен ${signal}, останавливаюсь...`);
-    controller?.stopAll();
-    void client
-      ?.disconnect()
-      .catch(() => undefined)
-      .finally(() => process.exit(0));
-  };
-  process.on("SIGINT", () => shutdown("SIGINT"));
-  process.on("SIGTERM", () => shutdown("SIGTERM"));
 }
 
 main().catch((error) => {

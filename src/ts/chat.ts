@@ -4,6 +4,7 @@ import type { TextMessageEvent } from "@honeybbq/teamspeak";
 import type { Config } from "../config.js";
 import type { MusicController, PlayMode } from "../controller.js";
 import { SearchSessions } from "../queue/search.js";
+import { enqueueTracks } from "../queue/enqueue.js";
 import {
   isPlaylistUrl,
   isYouTubeUrl,
@@ -143,31 +144,8 @@ async function handlePlay(deps: ChatRouterDeps, event: TextMessageEvent, rawArgu
           await reply(deps, event, ru.errors.noResults());
           return;
         }
-        const added: TrackInfo[] = [];
-        if (mode === "next") {
-          // Вставляем в начало очереди в исходном порядке: сначала играющий трек
-          // (если плеер свободен), остальные — в обратном порядке через addFront.
-          if (controller.isIdle && tracks.length > 0) {
-            const first = await controller.add(tracks[0]!, nick, uid, undefined, "normal");
-            if (first.started || first.position !== null) added.push(tracks[0]!);
-            for (let i = tracks.length - 1; i >= 1; i--) {
-              const result = await controller.add(tracks[i]!, nick, uid, undefined, "next");
-              if (result.started || result.position !== null) added.push(tracks[i]!);
-            }
-          } else {
-            for (let i = tracks.length - 1; i >= 0; i--) {
-              const result = await controller.add(tracks[i]!, nick, uid, undefined, "next");
-              if (result.started || result.position !== null) added.push(tracks[i]!);
-            }
-          }
-        } else {
-          for (let i = 0; i < tracks.length; i++) {
-            const trackMode: PlayMode = mode === "now" && i === 0 ? "now" : "normal";
-            const result = await controller.add(tracks[i]!, nick, uid, undefined, trackMode);
-            if (result.started || result.position !== null) added.push(tracks[i]!);
-          }
-        }
-        await reply(deps, event, ru.playlistAdded(added.length, tracks.length - added.length));
+        const { added, skipped } = await enqueueTracks(controller, tracks, nick, uid, mode);
+        await reply(deps, event, ru.playlistAdded(added.length, skipped));
       } catch (error) {
         await reply(deps, event, describeError(error));
       }

@@ -1,16 +1,27 @@
 import { describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
+  activePlayerCandidates,
   CandidateBreaker,
   classifyYtdlpError,
+  configurePlayerPool,
   extractVideoId,
   isPlaylistUrl,
   isYouTubeUrl,
   orderPlayerCandidates,
+  orderedCandidates,
   parseAfterMoveMeta,
   parseEntryList,
   parseExtraction,
   parseSingleVideo,
   playerClientExtractorArg,
+  playerPoolState,
+  playerPoolStatus,
+  resetCandidateBreaker,
+  setCandidateEnabled,
+  setCandidateOrder,
   PLAYER_CANDIDATES,
 } from "../src/audio/ytdlp.js";
 import { formatDuration, scalePcmVolume } from "../src/audio/encoder.js";
@@ -197,8 +208,64 @@ describe("пул кандидатов и circuit breaker", () => {
     expect(state.openUntil(id)).toBe(15 * 60_000 + 30 * 60_000);
     state.recordFailure(id, 45 * 60_000);
     expect(state.openUntil(id)).toBe(45 * 60_000 + 60 * 60_000);
+    expect(state.failures(id)).toBe(3);
+    state.reset(id);
+    expect(state.failures(id)).toBe(0);
+    state.recordFailure(id, 0);
     state.recordSuccess(id);
     expect(state.isOpen(id, 1_000_000)).toBe(false);
+  });
+});
+
+describe("рантайм-реестр пула конфигураций", () => {
+  it("выключает, переупорядочивает и сохраняет состояние в файл", () => {
+    const dir = mkdtempSync(join(tmpdir(), "ts6dj-pool-"));
+    const file = join(dir, "admin-state.json");
+    try {
+      configurePlayerPool(file);
+      expect(setCandidateEnabled("tv_samsung", false)).toBe(true);
+      expect(setCandidateEnabled("nope", false)).toBe(false);
+      expect(playerPoolStatus().find((c) => c.id === "tv_samsung")?.enabled).toBe(false);
+      expect(activePlayerCandidates().some((c) => c.id === "tv_samsung")).toBe(false);
+      expect(orderPlayerCandidates(1_000_000)[0]!.id).toBe("tv_embedded_adctx");
+
+      expect(setCandidateOrder(["web_music", "tv_samsung"])).toBe(true);
+      expect(setCandidateOrder([])).toBe(false);
+      expect(orderedCandidates().slice(0, 2).map((c) => c.id)).toEqual(["web_music", "tv_samsung"]);
+
+      // Перечитываем из файла: настройки переживают рестарт.
+      configurePlayerPool(file);
+      expect(playerPoolState().order.slice(0, 2)).toEqual(["web_music", "tv_samsung"]);
+      expect(playerPoolState().disabled).toEqual(["tv_samsung"]);
+    } finally {
+      configurePlayerPool(null);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("устойчив к повреждённому файлу состояния", () => {
+    const dir = mkdtempSync(join(tmpdir(), "ts6dj-pool-"));
+    const file = join(dir, "admin-state.json");
+    writeFileSync(file, "{not json");
+    try {
+      configurePlayerPool(file);
+      expect(playerPoolState().disabled).toEqual([]);
+      expect(orderedCandidates().map((c) => c.id)).toEqual(PLAYER_CANDIDATES.map((c) => c.id));
+    } finally {
+      configurePlayerPool(null);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("status показывает состояние breaker и сбрасывается", () => {
+    resetCandidateBreaker();
+    try {
+      const status = playerPoolStatus(1_000_000);
+      expect(status).toHaveLength(PLAYER_CANDIDATES.length);
+      expect(status.every((c) => c.enabled && !c.open && c.failures === 0)).toBe(true);
+    } finally {
+      resetCandidateBreaker();
+    }
   });
 });
 

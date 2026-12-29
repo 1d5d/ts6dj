@@ -1,0 +1,493 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Config } from "../src/config.js";
+import type { MusicController, PlayMode, SkipResult } from "../src/controller.js";
+import type { QueuedTrack } from "../src/queue/queue.js";
+import type { TrackInfo } from "../src/audio/ytdlp.js";
+import { Auth } from "../src/admin/auth.js";
+import { LogCapture } from "../src/admin/logcapture.js";
+import { startAdminServer, type AdminServer } from "../src/admin/server.js";
+
+const track = (id: string): TrackInfo => ({
+  id,
+  title: `Трек ${id}`,
+  durationSec: 100,
+  webpageUrl: `https://youtu.be/${id}`,
+});
+
+class FakeController {
+  state = "playing";
+  volume = 80;
+  isRadioEnabled = true;
+  positionSec: number | null = 42;
+  items: QueuedTrack[] = [];
+  nowPlayingInfo: { track: TrackInfo; requestedBy: string; positionLabel: string } | null = {
+    track: track("cur"),
+    requestedBy: "Дима",
+    positionLabel: "0:42 / 1:40",
+  };
+
+  async add(
+    added: TrackInfo,
+    requestedBy: string,
+    _uid?: string,
+    _cachedPath?: string,
+    mode: PlayMode = "normal",
+  ): Promise<{ started: boolean; position: number | null }> {
+    if (mode === "now") {
+      this.items = [];
+      return { started: true, position: null };
+    }
+    const entry: QueuedTrack = { track: added, requestedBy };
+    if (mode === "next") {
+      this.items.unshift(entry);
+      return { started: false, position: 1 };
+    }
+    this.items.push(entry);
+    return { started: false, position: this.items.length };
+  }
+
+  skip(): SkipResult {
+    return { action: "next", nextTitle: "Следующий" };
+  }
+
+  pause(): boolean {
+    return true;
+  }
+
+  resume(): boolean {
+    return true;
+  }
+
+  stopAll(): number {
+    const count = this.items.length;
+    this.items = [];
+    return count;
+  }
+
+  queueSnapshot(): readonly QueuedTrack[] {
+    return [...this.items];
+  }
+
+  removeAt(position: number): QueuedTrack | null {
+    const index = position - 1;
+    if (index < 0 || index >= this.items.length) return null;
+    return this.items.splice(index, 1)[0] ?? null;
+  }
+
+  clearQueue(): number {
+    const count = this.items.length;
+    this.items = [];
+    return count;
+  }
+
+  moveInQueue(from: number, to: number): boolean {
+    const fromIndex = from - 1;
+    const toIndex = to - 1;
+    if (fromIndex < 0 || fromIndex >= this.items.length) return false;
+    if (toIndex < 0 || toIndex >= this.items.length) return false;
+    const [item] = this.items.splice(fromIndex, 1);
+    if (item === undefined) return false;
+    this.items.splice(toIndex, 0, item);
+    return true;
+  }
+
+  setVolume(percent: number): void {
+    this.volume = percent;
+  }
+
+  setRadioEnabled(enabled: boolean): boolean {
+    this.isRadioEnabled = enabled;
+    return enabled;
+  }
+
+  async cacheStats(): Promise<{ files: number; bytes: number; maxBytes: number }> {
+    return { files: 2, bytes: 1024, maxBytes: 4096 };
+  }
+
+  async clearCache(): Promise<{ removed: number; freedBytes: number }> {
+    return { removed: 2, freedBytes: 1024 };
+  }
+}
+
+function baseConfig(overrides: Partial<Config> = {}): Config {
+  return {
+    host: "ts.example.com",
+    serverPassword: undefined,
+    channel: "Музыка",
+    channelPassword: undefined,
+    privilegeKey: undefined,
+    nickname: "ts6dj",
+    prefix: "!",
+    defaultVolume: 80,
+    volumeMax: 150,
+    searchResults: 5,
+    queueMax: 200,
+    playlistMax: 100,
+    dataDir: "./data",
+    cacheDir: "./data/cache",
+    cacheMaxBytes: 512 * 1024 * 1024,
+    showStatus: true,
+    autoPause: true,
+    radioEnabled: true,
+    radioTracks: 3,
+    radioHistory: 30,
+    adminUser: "admin",
+    adminPassword: "secret",
+    adminEnabled: true,
+    adminBind: "127.0.0.1",
+    adminPort: 0,
+    adminTlsCert: undefined,
+    adminTlsKey: undefined,
+    logFile: undefined,
+    ...overrides,
+  };
+}
+
+interface TestContext {
+  admin: AdminServer;
+  port: number;
+  capture: LogCapture;
+  controller: MusicController | null;
+  restarts: number;
+}
+
+async function startTestServer(overrides: Partial<Config> = {}): Promise<TestContext> {
+  const capture = new LogCapture({ maxLines: 100 });
+  const ctx = {
+    capture,
+    controller: new FakeController() as unknown as MusicController | null,
+    restarts: 0,
+  } as TestContext;
+  ctx.admin = await startAdminServer({
+    config: baseConfig(overrides),
+    capture,
+    getController: () => ctx.controller,
+    isTsConnected: () => true,
+    onRestart: () => {
+      ctx.restarts++;
+    },
+  });
+  ctx.port = ctx.admin.port;
+  return ctx;
+}
+
+interface ResponseLike {
+  status: number;
+  json: any;
+  headers: Headers;
+}
+
+async function request(
+  port: number,
+  method: string,
+  path: string,
+  opts: { body?: unknown; cookie?: string; headers?: Record<string, string> } = {},
+): Promise<ResponseLike> {
+  const headers: Record<string, string> = { ...(opts.headers ?? {}) };
+  if (opts.cookie !== undefined) headers["Cookie"] = opts.cookie;
+  let body: string | undefined;
+  if (opts.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    body = JSON.stringify(opts.body);
+  }
+  const res = await fetch(`http://127.0.0.1:${port}${path}`, { method, headers, body });
+  const text = await res.text();
+  let json: unknown = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    json = null;
+  }
+  return { status: res.status, json, headers: res.headers };
+}
+
+function post(
+  port: number,
+  path: string,
+  body: unknown,
+  cookie?: string,
+  headers: Record<string, string> = {},
+): Promise<ResponseLike> {
+  return request(port, "POST", path, {
+    body,
+    ...(cookie !== undefined ? { cookie } : {}),
+    headers: { "X-Requested-With": "ts6dj-admin", ...headers },
+  });
+}
+
+async function login(port: number): Promise<string> {
+  const res = await post(port, "/api/login", { user: "admin", password: "secret" });
+  expect(res.status).toBe(200);
+  const setCookie = res.headers.get("set-cookie") ?? "";
+  const cookie = setCookie.split(";")[0] ?? "";
+  expect(cookie).toMatch(/^ts6dj_admin=/);
+  return cookie;
+}
+
+describe("админ-панель: аутентификация", () => {
+  let ctx: TestContext;
+  beforeEach(async () => {
+    ctx = await startTestServer();
+  });
+  afterEach(async () => {
+    await ctx.admin.close();
+  });
+
+  it("требует CSRF-заголовок на POST", async () => {
+    const res = await request(ctx.port, "POST", "/api/login", {
+      body: { user: "admin", password: "secret" },
+    });
+    expect(res.status).toBe(403);
+  });
+
+  it("отклоняет неверный пароль и пускает с верным", async () => {
+    const bad = await post(ctx.port, "/api/login", { user: "admin", password: "wrong" });
+    expect(bad.status).toBe(401);
+    const cookie = await login(ctx.port);
+    const unauth = await request(ctx.port, "GET", "/api/state");
+    expect(unauth.status).toBe(401);
+    const state = await request(ctx.port, "GET", "/api/state", { cookie });
+    expect(state.status).toBe(200);
+  });
+
+  it("logout инвалидирует сессию", async () => {
+    const cookie = await login(ctx.port);
+    const logout = await post(ctx.port, "/api/logout", {}, cookie);
+    expect(logout.status).toBe(200);
+    const state = await request(ctx.port, "GET", "/api/state", { cookie });
+    expect(state.status).toBe(401);
+  });
+
+  it("отклоняет POST с чужим Origin", async () => {
+    const cookie = await login(ctx.port);
+    const res = await post(ctx.port, "/api/queue/clear", {}, cookie, { Origin: "http://evil.example" });
+    expect(res.status).toBe(403);
+    const same = await post(ctx.port, "/api/queue/clear", {}, cookie, { Origin: `http://127.0.0.1:${ctx.port}` });
+    expect(same.status).toBe(200);
+  });
+
+  it("блокирует после 5 неудачных попыток входа", async () => {
+    for (let i = 0; i < 4; i++) {
+      const res = await post(ctx.port, "/api/login", { user: "admin", password: "wrong" });
+      expect(res.status).toBe(401);
+    }
+    const fifth = await post(ctx.port, "/api/login", { user: "admin", password: "wrong" });
+    expect(fifth.status).toBe(429);
+    const correct = await post(ctx.port, "/api/login", { user: "admin", password: "secret" });
+    expect(correct.status).toBe(429);
+  });
+
+  it("Auth выставляет Secure-cookie при HTTPS и блокирует по IP", () => {
+    const auth = new Auth("admin", "secret", true);
+    const ok = auth.login("admin", "secret", "1.2.3.4", 1_000);
+    expect(ok.ok).toBe(true);
+    if (ok.ok) {
+      expect(auth.cookieHeader(ok.token, ok.maxAgeSec)).toContain("Secure");
+      expect(auth.cookieHeader(ok.token, ok.maxAgeSec)).toContain("HttpOnly");
+      expect(auth.cookieHeader(ok.token, ok.maxAgeSec)).toContain("SameSite=Strict");
+    }
+    for (let i = 0; i < 4; i++) auth.login("admin", "bad", "5.6.7.8", 1_000);
+    const blocked = auth.login("admin", "bad", "5.6.7.8", 1_000);
+    expect(blocked.ok).toBe(false);
+    if (!blocked.ok) expect(blocked.status).toBe(429);
+    const otherIp = auth.login("admin", "secret", "9.9.9.9", 1_000);
+    expect(otherIp.ok).toBe(true);
+  });
+});
+
+describe("админ-панель: API", () => {
+  let ctx: TestContext;
+  let cookie: string;
+  beforeEach(async () => {
+    ctx = await startTestServer();
+    cookie = await login(ctx.port);
+  });
+  afterEach(async () => {
+    await ctx.admin.close();
+  });
+
+  it("GET /api/state отдаёт состояние, очередь, кэш и yt-dlp", async () => {
+    const fake = ctx.controller as unknown as FakeController;
+    await fake.add(track("a"), "Дима");
+    const res = await request(ctx.port, "GET", "/api/state", { cookie });
+    expect(res.status).toBe(200);
+    expect(res.json.connected).toBe(true);
+    expect(res.json.state).toBe("playing");
+    expect(res.json.volume).toBe(80);
+    expect(res.json.volumeMax).toBe(150);
+    expect(res.json.nowPlaying.title).toBe("Трек cur");
+    expect(res.json.nowPlaying.positionSec).toBe(42);
+    expect(res.json.queue).toHaveLength(1);
+    expect(res.json.queue[0].position).toBe(1);
+    expect(res.json.cache).toEqual({ files: 2, bytes: 1024, maxBytes: 4096 });
+    expect(res.json.ytdlp.workers.size).toBeGreaterThanOrEqual(1);
+    expect(res.json.ts.channel).toBe("Музыка");
+  });
+
+  it("управление плеером: pause/skip/volume/radio и валидация", async () => {
+    const pause = await post(ctx.port, "/api/player", { action: "pause" }, cookie);
+    expect(pause.status).toBe(200);
+    expect(pause.json.changed).toBe(true);
+    const skip = await post(ctx.port, "/api/player", { action: "skip" }, cookie);
+    expect(skip.json.skip.nextTitle).toBe("Следующий");
+    const volume = await post(ctx.port, "/api/player", { volume: 55 }, cookie);
+    expect(volume.json.volume).toBe(55);
+    const tooLoud = await post(ctx.port, "/api/player", { volume: 500 }, cookie);
+    expect(tooLoud.status).toBe(400);
+    const radio = await post(ctx.port, "/api/player", { radio: false }, cookie);
+    expect(radio.json.radioEnabled).toBe(false);
+    const empty = await post(ctx.port, "/api/player", {}, cookie);
+    expect(empty.status).toBe(400);
+  });
+
+  it("очередь: добавление, перемещение, удаление, очистка", async () => {
+    const add = await post(ctx.port, "/api/queue/add", { track: track("a"), mode: "normal" }, cookie);
+    expect(add.status).toBe(200);
+    expect(add.json.added).toBe(1);
+    await post(ctx.port, "/api/queue/add", { track: track("b") }, cookie);
+    await post(ctx.port, "/api/queue/add", { track: track("c") }, cookie);
+
+    const move = await post(ctx.port, "/api/queue/move", { from: 3, to: 1 }, cookie);
+    expect(move.status).toBe(200);
+    const state = await request(ctx.port, "GET", "/api/state", { cookie });
+    expect(state.json.queue.map((q: { title: string }) => q.title)).toEqual(["Трек c", "Трек a", "Трек b"]);
+
+    const remove = await post(ctx.port, "/api/queue/remove", { position: 2 }, cookie);
+    expect(remove.status).toBe(200);
+    const missing = await post(ctx.port, "/api/queue/remove", { position: 99 }, cookie);
+    expect(missing.status).toBe(404);
+    const badMove = await post(ctx.port, "/api/queue/move", { from: 1, to: 99 }, cookie);
+    expect(badMove.status).toBe(404);
+
+    const clear = await post(ctx.port, "/api/queue/clear", {}, cookie);
+    expect(clear.json.removed).toBe(2);
+
+    const badTrack = await post(ctx.port, "/api/queue/add", { track: { id: "x" } }, cookie);
+    expect(badTrack.status).toBe(400);
+  });
+
+  it("без контроллера отвечает 409", async () => {
+    ctx.controller = null;
+    const res = await post(ctx.port, "/api/player", { action: "pause" }, cookie);
+    expect(res.status).toBe(409);
+  });
+
+  it("очистка кэша и перезапуск", async () => {
+    const clear = await post(ctx.port, "/api/cache/clear", {}, cookie);
+    expect(clear.json).toEqual({ ok: true, removed: 2, freedBytes: 1024 });
+    const restart = await post(ctx.port, "/api/bot/restart", {}, cookie);
+    expect(restart.status).toBe(200);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    expect(ctx.restarts).toBe(1);
+  });
+
+  it("пул конфигураций: список, вкл/выкл, порядок, сброс breaker, валидация", async () => {
+    const list = await request(ctx.port, "GET", "/api/players", { cookie });
+    expect(list.status).toBe(200);
+    expect(list.json.candidates).toHaveLength(6);
+    expect(list.json.candidates[0].id).toBe("tv_embedded_adctx");
+
+    const toggle = await post(ctx.port, "/api/players", { action: "toggle", id: "tv_samsung", enabled: false }, cookie);
+    expect(toggle.status).toBe(200);
+    expect(toggle.json.candidates.find((c: { id: string }) => c.id === "tv_samsung").enabled).toBe(false);
+
+    const order = await post(
+      ctx.port,
+      "/api/players",
+      { action: "order", ids: ["web_music", "tv_samsung"] },
+      cookie,
+    );
+    expect(order.status).toBe(200);
+    expect(order.json.candidates.slice(0, 2).map((c: { id: string }) => c.id)).toEqual(["web_music", "tv_samsung"]);
+
+    const reset = await post(ctx.port, "/api/players", { action: "reset" }, cookie);
+    expect(reset.status).toBe(200);
+    const resetBad = await post(ctx.port, "/api/players", { action: "reset", id: "nope" }, cookie);
+    expect(resetBad.status).toBe(404);
+
+    const badToggle = await post(ctx.port, "/api/players", { action: "toggle", id: "nope", enabled: true }, cookie);
+    expect(badToggle.status).toBe(404);
+    const badTest = await post(ctx.port, "/api/players", { action: "test", id: "nope" }, cookie);
+    expect(badTest.status).toBe(404);
+    const unknownTask = await request(ctx.port, "GET", "/api/players/test/unknown", { cookie });
+    expect(unknownTask.status).toBe(404);
+  });
+
+  it("логи: буфер, фильтр since и SSE", async () => {
+    ctx.capture.record("info", ["первая строка"]);
+    ctx.capture.record("warn", ["вторая строка"]);
+    const all = await request(ctx.port, "GET", "/api/logs", { cookie });
+    expect(all.status).toBe(200);
+    expect(all.json.lines.map((l: { text: string }) => l.text)).toEqual(["первая строка", "вторая строка"]);
+    const firstId = all.json.lines[0].id as number;
+    const since = await request(ctx.port, "GET", `/api/logs?since=${firstId}`, { cookie });
+    expect(since.json.lines.map((l: { text: string }) => l.text)).toEqual(["вторая строка"]);
+    expect(since.json.nextId).toBe(all.json.nextId);
+
+    const controller = new AbortController();
+    const res = await fetch(`http://127.0.0.1:${ctx.port}/api/logs/stream?since=0`, {
+      headers: { Cookie: cookie },
+      signal: controller.signal,
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/event-stream");
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    let text = "";
+    const deadline = Date.now() + 2000;
+    while (!text.includes("вторая строка") && Date.now() < deadline) {
+      const chunk = await Promise.race([
+        reader.read(),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timeout")), 500)),
+      ]).catch(() => ({ done: true, value: undefined }) as const);
+      if (chunk.done) break;
+      if (chunk.value !== undefined) text += decoder.decode(chunk.value, { stream: true });
+    }
+    controller.abort();
+    expect(text).toContain("первая строка");
+    expect(text).toContain("вторая строка");
+  });
+
+  it("статика и заголовки безопасности, 404 и лимит тела", async () => {
+    const page = await fetch(`http://127.0.0.1:${ctx.port}/`);
+    expect(page.status).toBe(200);
+    expect(page.headers.get("content-security-policy")).toContain("default-src 'self'");
+    expect(page.headers.get("x-frame-options")).toBe("DENY");
+    expect(await page.text()).toContain("ts6dj");
+    const js = await fetch(`http://127.0.0.1:${ctx.port}/app.js`);
+    expect(js.status).toBe(200);
+    const css = await fetch(`http://127.0.0.1:${ctx.port}/app.css`);
+    expect(css.status).toBe(200);
+    const missing = await request(ctx.port, "GET", "/nope");
+    expect(missing.status).toBe(404);
+    const huge = await post(ctx.port, "/api/queue/clear", { pad: "x".repeat(70_000) }, cookie);
+    expect(huge.status).toBe(413);
+  });
+});
+
+describe("LogCapture", () => {
+  it("кольцевой буфер, подписчики и файл", () => {
+    const dir = mkdtempSync(join(tmpdir(), "ts6dj-log-"));
+    const file = join(dir, "bot.log");
+    try {
+      const capture = new LogCapture({ maxLines: 100, file });
+      const seen: string[] = [];
+      const unsubscribe = capture.subscribe((line) => seen.push(line.text));
+      for (let i = 0; i < 105; i++) capture.record("info", [`строка ${i}`]);
+      expect(capture.size).toBe(100);
+      expect(capture.snapshot()[0]?.text).toBe("строка 5");
+      expect(seen).toHaveLength(105);
+      unsubscribe();
+      capture.record("warn", ["после отписки"]);
+      expect(seen).toHaveLength(105);
+      const content = readFileSync(file, "utf8");
+      expect(content).toContain("[info] строка 0");
+      expect(content).toContain("[warn] после отписки");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

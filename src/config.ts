@@ -67,9 +67,27 @@ export interface Config {
   readonly radioTracks: number;
   /** Радио: размер истории недавних треков (против повторов) */
   readonly radioHistory: number;
+  /** Пользователь админ-панели (панель включена, только если заданы user и password) */
+  readonly adminUser: string | undefined;
+  /** Пароль админ-панели */
+  readonly adminPassword: string | undefined;
+  /** Панель включена */
+  readonly adminEnabled: boolean;
+  /** Адрес, на котором слушает админ-панель */
+  readonly adminBind: string;
+  /** Порт админ-панели */
+  readonly adminPort: number;
+  /** Путь к TLS-сертификату (PEM); вместе с ключом включает HTTPS */
+  readonly adminTlsCert: string | undefined;
+  /** Путь к TLS-ключу (PEM) */
+  readonly adminTlsKey: string | undefined;
+  /** Файл, в который дублируются логи (если задан) */
+  readonly logFile: string | undefined;
 }
 
 export function loadConfig(): Config {
+  const adminUser = process.env.ADMIN_USER || undefined;
+  const adminPassword = process.env.ADMIN_PASSWORD || undefined;
   return {
     host: str("TS_HOST"),
     serverPassword: process.env.TS_SERVER_PASSWORD || undefined,
@@ -91,5 +109,13 @@ export function loadConfig(): Config {
     radioEnabled: bool("RADIO_ENABLED", true),
     radioTracks: int("RADIO_TRACKS", 3, 1, 10),
     radioHistory: int("RADIO_HISTORY", 30, 5, 200),
+    adminUser,
+    adminPassword,
+    adminEnabled: adminUser !== undefined && adminPassword !== undefined,
+    adminBind: str("ADMIN_BIND", "127.0.0.1"),
+    adminPort: int("ADMIN_PORT", 8080, 1, 65535),
+    adminTlsCert: process.env.ADMIN_TLS_CERT || undefined,
+    adminTlsKey: process.env.ADMIN_TLS_KEY || undefined,
+    logFile: process.env.LOG_FILE || undefined,
   };
 }

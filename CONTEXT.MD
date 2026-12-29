@@ -19,6 +19,7 @@
 | TS-протокол | `@honeybbq/teamspeak` |
 | Извлечение YouTube | `yt-dlp` (pin в `Dockerfile`), `yt-dlp-ejs`, `bgutil-ytdlp-pot-provider` |
 | Аудио | `ffmpeg` (PCM 48 kHz stereo, `loudnorm`), `@discordjs/opus` (CBR 96 kbps) |
+| Админ-панель | встроенная: `node:http/https`, vanilla JS, cookie-сессии, без внешних зависимостей |
 | Тесты | `vitest` |
 | Деплой | Docker / docker compose, опционально `deploy.sh` |
 
@@ -50,8 +51,14 @@ src/
 │   ├── pipeline.ts      # ffmpeg → PCM → Opus → TS
 │   └── encoder.ts       # Opus-энкодер, громкость, форматирование времени
 ├── queue/
-│   ├── queue.ts         # FIFO-очередь с лимитом
+│   ├── queue.ts         # FIFO-очередь с лимитом и moveAt
+│   ├── enqueue.ts       # добавление списка треков с режимами normal/next/now (чат и панель)
 │   └── search.ts        # сессии !search → !play N (TTL 5 минут)
+├── admin/
+│   ├── server.ts        # HTTP(S)-сервер панели, JSON-API, CSRF, SSE логов
+│   ├── auth.ts          # cookie-сессии, timing-safe пароль, rate-limit по IP
+│   ├── logcapture.ts    # перехват console.* → кольцевой буфер (2000 строк) + файл
+│   └── ui.ts            # фронтенд одним inline-HTML/CSS/JS (vanilla, RU)
 └── i18n/ru.ts           # все тексты ответов
 ytdlp_worker.py          # тёплый Python-воркер: yt_dlp.main() in-process (JSON-lines)
 tests/                   # vitest: unit + интеграция с ffmpeg
@@ -128,6 +135,68 @@ n-challenge с ~3–4 с до ~0.5 с на слабом CPU. Кэш лежит �
   может завершаться с кодом `101` после `--max-downloads` — это штатный успех
   при непустом JSON.
 
+### Админ-панель, логи и рантайм-пул конфигураций
+
+- Панель включается только при заданных `ADMIN_USER` и `ADMIN_PASSWORD`; стартует
+  до подключения к TeamSpeak, поэтому доступна и при недоступном TS.
+- Стек без новых зависимостей: `node:http` (или `node:https` при
+  `ADMIN_TLS_CERT`+`ADMIN_TLS_KEY`), статика инлайном в `src/admin/ui.ts` (в Docker
+  копируется только `dist/`). API: состояние, очередь (add/search/remove/move/clear),
+  плеер (pause/resume/skip/stop/volume/radio), логи (буфер + SSE), пул конфигураций
+  (toggle/order/reset/test), очистка кэша, перезапуск.
+- Авторизация: форма входа → сессия в памяти (cookie `HttpOnly; SameSite=Strict`,
+  `Secure` при HTTPS, TTL 12 ч), сравнение пароля timing-safe, 5 неудачных попыток
+  с IP → блок 5 минут. CSRF: заголовок `X-Requested-With: ts6dj-admin` + сверка
+  `Origin` с `Host` для всех POST. Заголовки CSP/nosniff/X-Frame-Options.
+- Docker и bind: внутри контейнера `ADMIN_BIND=0.0.0.0` (задан в compose), а
+  наружный доступ управляется пробросом `ports: ${ADMIN_PUBLISH:-127.0.0.1:8080}:…`.
+  Вне Docker действует `ADMIN_BIND` (по умолчанию `127.0.0.1:8080`). Bind не на
+  loopback без TLS пишет предупреждение в лог.
+- Логи: `LogCapture` перехватывает `console.log/info/debug/warn/error` при старте
+  панели, держит последние 2000 строк и опционально дублирует в `LOG_FILE`
+  (в compose: `/app/data/bot.log`). Живой хвост — SSE `/api/logs/stream`.
+- Пул конфигураций: поверх `PLAYER_CANDIDATES` работает рантайм-реестр
+  (порядок + выключенные) в `ytdlp.ts`; `configurePlayerPool(path)` загружает/сохраняет
+  `data/admin-state.json` (повреждённый файл → дефолты с warning). `breakerSnapshot`
+  через `playerPoolStatus()`, `resetCandidateBreaker()`, `probeCandidate()` (тест
+  кандидата без влияния на breaker; на панели — асинхронная задача с опросом).
+- Правки контроллера для панели: `Queue.moveAt`/`moveInQueue`, `cacheStats`,
+  `clearCache` (файл текущего трека сохраняется), полный `nowPlayingInfo` с `id`/
+  `webpageUrl`, `positionSec`. `stopAll()` и `skip()` сбрасывают `loading` и
+  инкрементируют `epoch`, чтобы отменить подвисшие старты.
+- Мок-тесты `chat`/`controller` мокают `../src/audio/ytdlp.js`: при добавлении
+  экспортов в `ytdlp.ts` обновляйте моки, если они импортируются в тестируемых модулях.
+
+- Панель включается только при заданных `ADMIN_USER` и `ADMIN_PASSWORD`; стартует
+  до подключения к TeamSpeak, поэтому доступна и при недоступном TS.
+- Стек без новых зависимостей: `node:http` (или `node:https` при
+  `ADMIN_TLS_CERT`+`ADMIN_TLS_KEY`), статика инлайном в `src/admin/ui.ts` (в Docker
+  копируется только `dist/`). API: состояние, очередь (add/search/remove/move/clear),
+  плеер (pause/resume/skip/stop/volume/radio), логи (буфер + SSE), пул конфигураций
+  (toggle/order/reset/test), очистка кэша, перезапуск.
+- Авторизация: форма входа → сессия в памяти (cookie `HttpOnly; SameSite=Strict`,
+  `Secure` при HTTPS, TTL 12 ч), сравнение пароля timing-safe, 5 неудачных попыток
+  с IP → блок 5 минут. CSRF: заголовок `X-Requested-With: ts6dj-admin` + сверка
+  `Origin` с `Host` для всех POST. Заголовки CSP/nosniff/X-Frame-Options.
+- Docker и bind: внутри контейнера `ADMIN_BIND=0.0.0.0` (задан в compose), а
+  наружный доступ управляется пробросом `ports: ${ADMIN_PUBLISH:-127.0.0.1:8080}:…`.
+  Вне Docker действует `ADMIN_BIND` (по умолчанию `127.0.0.1:8080`). Bind не на
+  loopback без TLS пишет предупреждение в лог.
+- Логи: `LogCapture` перехватывает `console.log/info/debug/warn/error` при старте
+  панели, держит последние 2000 строк и опционально дублирует в `LOG_FILE`
+  (в compose: `/app/data/bot.log`). Живой хвост — SSE `/api/logs/stream`.
+- Пул конфигураций: поверх `PLAYER_CANDIDATES` работает рантайм-реестр
+  (порядок + выключенные) в `ytdlp.ts`; `configurePlayerPool(path)` загружает/сохраняет
+  `data/admin-state.json` (повреждённый файл → дефолты с warning). Снимок breaker —
+  `playerPoolStatus()`, сброс — `resetCandidateBreaker()`, тест — `probeCandidate()`
+  (без влияния на breaker; на панели — асинхронная задача с опросом).
+- Правки контроллера для панели: `Queue.moveAt`/`moveInQueue`, `cacheStats`,
+  `clearCache` (файл текущего трека сохраняется), полный `nowPlayingInfo` с `id`/
+  `webpageUrl`, `positionSec`. `stopAll()` и `skip()` сбрасывают `loading` и
+  инкрементируют `epoch`, чтобы отменить подвисшие старты.
+- Мок-тесты `chat`/`controller` мокают `../src/audio/ytdlp.js`: при добавлении
+  экспортов в `ytdlp.ts` обновляйте моки, если они импортируются в тестируемых модулях.
+
 ### Безопасность и публикация
 
 - `.env`, `cookies.txt`, `data/` (identity), `dist/`, `.remote-host`, `*.log`
@@ -165,14 +234,19 @@ n-challenge с ~3–4 с до ~0.5 с на слабом CPU. Кэш лежит �
   `AUTO_PAUSE`, `SEARCH_RESULTS`, `QUEUE_MAX`, `PLAYLIST_MAX`;
 - данные и сеть: `DATA_DIR`, `CACHE_DIR`, `CACHE_MAX_MB`, `YTDLP_WORKERS`,
   `YT_DLP_COOKIES`, `YT_DLP_POT_BASE_URL`;
-- радио: `RADIO_ENABLED`, `RADIO_TRACKS`, `RADIO_HISTORY`.
+- радио: `RADIO_ENABLED`, `RADIO_TRACKS`, `RADIO_HISTORY`;
+- админ-панель: `ADMIN_USER`, `ADMIN_PASSWORD` (оба обязательны для включения),
+  `ADMIN_BIND` (`127.0.0.1`), `ADMIN_PORT` (`8080`), `ADMIN_PUBLISH`
+  (`127.0.0.1:8080`, только compose), `ADMIN_TLS_CERT`/`ADMIN_TLS_KEY`
+  (PEM, включают HTTPS), `LOG_FILE` (дублирование логов, в compose
+  `/app/data/bot.log`).
 
 ## Разработка и проверки
 
 ```bash
 npm ci
 npm run typecheck
-npm test            # 64 теста: парсинг, очередь, кэш, чат, контроллер, ffmpeg
+npm test            # 95 тестов: парсинг, очередь, кэш, чат, контроллер, ffmpeg, админ-панель
 npm run build
 npm run dev         # tsx + .env
 ```

@@ -23,6 +23,7 @@ Architecture, code structure and key decisions are described in [CONTEXT.MD](CON
 - ⏭ Next-track preloading — no silence between songs
 - 💤 Auto-pause when nobody is in the channel
 - ♻️ Auto-reconnect with anti-flood handling, survives server restarts
+- 🖥 Lightweight web admin panel: queue, logs, YouTube config pool, status
 - 🐳 Single container, bot identity is preserved in a volume
 
 ## Quick start (Docker)
@@ -190,6 +191,41 @@ docker compose exec ts6dj yt-dlp --js-runtimes node \
   --print "%(title)s" "https://www.youtube.com/watch?v=A2VpR8HahKc"
 ```
 
+## Web admin panel
+
+The built-in lightweight panel (no external dependencies, `node:http/https`) is
+enabled by setting `ADMIN_USER` and `ADMIN_PASSWORD` in `.env`. Without them the
+panel does not start.
+
+Sections:
+
+- **Queue** — view, add by URL/search (queue / next / now), move, remove, clear;
+  pause, resume, skip, stop, volume, radio.
+- **Logs** — the last 2000 lines in memory with a live tail (SSE) and optional
+  duplication to `LOG_FILE` (Docker default `/app/data/bot.log`).
+- **Configurations** — YouTube pool circuit breaker state, enable/disable
+  candidates, reorder priorities, reset breaker, test run a candidate. Changes
+  are saved to `data/admin-state.json` and survive restarts.
+- **Status** — TS connection, uptime, track cache (size/limit), yt-dlp workers,
+  cookies/PO provider; cache cleanup and bot restart (Docker brings the container
+  back thanks to `restart: unless-stopped`).
+
+Access and security:
+
+- Authentication — login form, session cookie (`HttpOnly`, `SameSite=Strict`,
+  `Secure` over HTTPS), 12-hour session. CSRF protection (custom header + `Origin`
+  check) and a 5-minute lockout after 5 failed login attempts per IP.
+- Outside Docker the listen address is `ADMIN_BIND` (default `127.0.0.1`, port
+  `ADMIN_PORT=8080`).
+- In Docker the panel always listens on `0.0.0.0` inside the container; external
+  exposure is controlled by the `ADMIN_PUBLISH` port mapping in `.env`:
+  `127.0.0.1:8080` — host only, `0.0.0.0:8080` — exposed.
+- HTTPS: set `ADMIN_TLS_CERT` and `ADMIN_TLS_KEY` (PEM files; in Docker mount the
+  certificate directory to `/app/certs:ro` and use paths like `/app/certs/...`).
+  Alternatively put a reverse proxy (nginx/caddy) in front of the HTTP panel.
+  Binding externally without HTTPS logs a warning — never leave the panel open
+  without TLS.
+
 ## Structure and development
 
 ```bash
@@ -200,7 +236,8 @@ npm run typecheck # tsc --noEmit
 ```
 
 Sources are in `src/`: TS connection (`ts/`), chat commands (`ts/chat.ts`),
-audio pipeline (`audio/`: yt-dlp → ffmpeg → Opus), queue (`queue/`).
+audio pipeline (`audio/`: yt-dlp → ffmpeg → Opus), queue (`queue/`),
+admin panel (`admin/`).
 
 ## License
 

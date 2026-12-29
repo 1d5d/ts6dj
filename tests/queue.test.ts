@@ -63,4 +63,19 @@ describe("Queue", () => {
     expect(queue.length).toBe(0);
     expect(queue.clear()).toBe(0);
   });
+
+  it("moveAt переставляет трек и проверяет границы", () => {
+    const queue = new Queue(10);
+    queue.add({ track: track("a"), requestedBy: "x" });
+    queue.add({ track: track("b"), requestedBy: "x" });
+    queue.add({ track: track("c"), requestedBy: "x" });
+    expect(queue.moveAt(3, 1)).toBe(true);
+    expect(queue.snapshot().map((q) => q.track.id)).toEqual(["c", "a", "b"]);
+    expect(queue.moveAt(1, 3)).toBe(true);
+    expect(queue.snapshot().map((q) => q.track.id)).toEqual(["a", "b", "c"]);
+    expect(queue.moveAt(2, 2)).toBe(true);
+    expect(queue.moveAt(0, 1)).toBe(false);
+    expect(queue.moveAt(1, 4)).toBe(false);
+    expect(queue.moveAt(4, 1)).toBe(false);
+  });
 });

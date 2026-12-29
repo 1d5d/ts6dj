@@ -79,4 +79,24 @@ describe("TrackCache", () => {
     expect(existsSync(b)).toBe(true);
     void statSync;
   });
+
+  it("stats считает готовые файлы и байты, игнорируя .part", async () => {
+    const cache = new TrackCache(dir, 2048);
+    makeFile("a.webm", 100, 0);
+    makeFile("b.webm", 200, 0);
+    makeFile("c.webm.123.part", 999, 0);
+    expect(await cache.stats()).toEqual({ files: 2, bytes: 300, maxBytes: 2048 });
+  });
+
+  it("clear удаляет готовые файлы, сохраняя keepPath и активные .part", async () => {
+    const cache = new TrackCache(dir, 2048);
+    const keep = makeFile("keep.webm", 100, 0);
+    const other = makeFile("other.webm", 200, 0);
+    makeFile("active.webm.1.part", 50, 0);
+    const result = await cache.clear(keep);
+    expect(result).toEqual({ removed: 1, freedBytes: 200 });
+    expect(existsSync(keep)).toBe(true);
+    expect(existsSync(other)).toBe(false);
+    expect(existsSync(join(dir, "active.webm.1.part"))).toBe(true);
+  });
 });

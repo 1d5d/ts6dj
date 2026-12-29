@@ -1,4 +1,5 @@
 import { mkdir, open, readdir, rename, rm, stat, utimes } from "node:fs/promises";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
@@ -161,14 +162,168 @@ export class CandidateBreaker {
   recordSuccess(id: string): void {
     this.state.delete(id);
   }
+
+  /** Сколько отказов накоплено у кандидата (0 — CircuitBreaker ничего не помнит). */
+  failures(id: string): number {
+    return this.state.get(id)?.failures ?? 0;
+  }
+
+  /** Сброс breaker для одного кандидата или для всех. */
+  reset(id?: string): void {
+    if (id === undefined) this.state.clear();
+    else this.state.delete(id);
+  }
 }
 
 const breaker = new CandidateBreaker();
 
+interface PlayerPoolOverrides {
+  order: string[] | null;
+  disabled: Set<string>;
+}
+
+const DEFAULT_ORDER: readonly string[] = PLAYER_CANDIDATES.map((candidate) => candidate.id);
+let poolOverrides: PlayerPoolOverrides = { order: null, disabled: new Set() };
+let poolStateFile: string | null = null;
+
+function effectiveOrder(): string[] {
+  const known = new Set(DEFAULT_ORDER);
+  const custom = (poolOverrides.order ?? []).filter((id) => known.has(id));
+  const rest = DEFAULT_ORDER.filter((id) => !custom.includes(id));
+  return [...custom, ...rest];
+}
+
+/** Все кандидаты в настроенном порядке (включая выключенные). */
+export function orderedCandidates(): PlayerCandidate[] {
+  const byId = new Map(PLAYER_CANDIDATES.map((candidate) => [candidate.id, candidate]));
+  const result: PlayerCandidate[] = [];
+  for (const id of effectiveOrder()) {
+    const candidate = byId.get(id);
+    if (candidate !== undefined) result.push(candidate);
+  }
+  return result;
+}
+
+/** Активные (включённые) кандидаты в настроенном порядке. */
+export function activePlayerCandidates(): PlayerCandidate[] {
+  return orderedCandidates().filter((candidate) => !poolOverrides.disabled.has(candidate.id));
+}
+
+export interface PlayerCandidateStatus {
+  readonly id: string;
+  readonly client: string;
+  readonly adPlaybackContext: boolean;
+  readonly fetchPot: "always" | "never";
+  readonly enabled: boolean;
+  readonly failures: number;
+  /** До какого времени (мс epoch) кандидат отключён breaker'ом, либо null. */
+  readonly openUntil: number | null;
+  readonly open: boolean;
+}
+
+export interface PlayerPoolState {
+  readonly order: string[];
+  readonly disabled: string[];
+}
+
+export function playerPoolState(): PlayerPoolState {
+  return {
+    order: effectiveOrder(),
+    disabled: DEFAULT_ORDER.filter((id) => poolOverrides.disabled.has(id)),
+  };
+}
+
+export function playerPoolStatus(now = Date.now()): PlayerCandidateStatus[] {
+  return orderedCandidates().map((candidate) => {
+    const openUntil = breaker.openUntil(candidate.id);
+    return {
+      id: candidate.id,
+      client: candidate.client,
+      adPlaybackContext: candidate.adPlaybackContext,
+      fetchPot: candidate.fetchPot,
+      enabled: !poolOverrides.disabled.has(candidate.id),
+      failures: breaker.failures(candidate.id),
+      openUntil,
+      open: breaker.isOpen(candidate.id, now),
+    };
+  });
+}
+
+function persistPoolState(): void {
+  if (poolStateFile === null) return;
+  const tmp = `${poolStateFile}.${process.pid}.tmp`;
+  try {
+    mkdirSync(dirname(poolStateFile), { recursive: true });
+    const data = { playerPool: playerPoolState() };
+    writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
+    renameSync(tmp, poolStateFile);
+  } catch (error) {
+    rmSync(tmp, { force: true });
+    console.warn(`[ytdlp] Не удалось сохранить состояние пула в ${poolStateFile}:`, (error as Error).message);
+  }
+}
+
+/**
+ * Загружает рантайм-состояние пула (порядок, выключенные кандидаты) из файла
+ * и запоминает его для сохранения при изменениях. null — только в памяти.
+ */
+export function configurePlayerPool(stateFile: string | null): void {
+  poolStateFile = stateFile;
+  poolOverrides = { order: null, disabled: new Set() };
+  if (stateFile === null) return;
+  try {
+    const raw = JSON.parse(readFileSync(stateFile, "utf8")) as {
+      playerPool?: { order?: unknown; disabled?: unknown };
+    };
+    const known = new Set(DEFAULT_ORDER);
+    const isKnownId = (value: unknown): value is string => typeof value === "string" && known.has(value);
+    const rawOrder = raw.playerPool?.order;
+    const order = Array.isArray(rawOrder) ? [...new Set(rawOrder.filter(isKnownId))] : [];
+    const rawDisabled = raw.playerPool?.disabled;
+    const disabled = Array.isArray(rawDisabled) ? rawDisabled.filter(isKnownId) : [];
+    poolOverrides = {
+      order: order.length > 0 ? order : null,
+      disabled: new Set(disabled),
+    };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      console.warn(
+        `[ytdlp] Не удалось прочитать ${stateFile}, использую настройки пула по умолчанию:`,
+        (error as Error).message,
+      );
+    }
+  }
+}
+
+/** Включает/выключает кандидата (сохраняет состояние, если задан файл). */
+export function setCandidateEnabled(id: string, enabled: boolean): boolean {
+  if (!DEFAULT_ORDER.includes(id)) return false;
+  if (enabled) poolOverrides.disabled.delete(id);
+  else poolOverrides.disabled.add(id);
+  persistPoolState();
+  return true;
+}
+
+/** Задаёт порядок приоритета кандидатов (неизвестные id игнорируются). */
+export function setCandidateOrder(ids: readonly string[]): boolean {
+  const known = new Set(DEFAULT_ORDER);
+  const unique = [...new Set(ids.filter((id) => known.has(id)))];
+  if (unique.length === 0) return false;
+  poolOverrides.order = [...unique, ...DEFAULT_ORDER.filter((id) => !unique.includes(id))];
+  persistPoolState();
+  return true;
+}
+
+/** Сбрасывает circuit breaker одному кандидату или всем. */
+export function resetCandidateBreaker(id?: string): void {
+  if (id === undefined) breaker.reset();
+  else breaker.reset(id);
+}
+
 /** Доступные кандидаты в порядке приоритета; если открыты все — один самый ранний canary. */
 export function orderPlayerCandidates(
   now = Date.now(),
-  candidates: readonly PlayerCandidate[] = PLAYER_CANDIDATES,
+  candidates: readonly PlayerCandidate[] = activePlayerCandidates(),
   state: CandidateBreaker = breaker,
 ): PlayerCandidate[] {
   const available = candidates.filter((candidate) => !state.isOpen(candidate.id, now));
@@ -420,6 +575,36 @@ export function prewarmYtdlp(): void {
   } catch {
     workerSlots.pop();
   }
+}
+
+export interface WorkerPoolStatus {
+  /** Размер пула воркеров (YTDLP_WORKERS). */
+  readonly size: number;
+  /** Сколько процессов реально запущено. */
+  readonly alive: number;
+  /** Сколько воркеров сейчас заняты задачей. */
+  readonly busy: number;
+  /** Сколько задач ждут свободного воркера. */
+  readonly queued: number;
+}
+
+export function workerPoolStatus(): WorkerPoolStatus {
+  return {
+    size: WORKER_POOL_SIZE,
+    alive: workerSlots.filter((slot) => slot.child !== null).length,
+    busy: workerSlots.filter((slot) => slot.current !== null).length,
+    queued: workerQueue.length,
+  };
+}
+
+/** Сводка настроек yt-dlp для админ-панели (без секретов). */
+export function ytdlpRuntimeInfo(): { cookies: boolean; potBaseUrl: string | null; workers: WorkerPoolStatus } {
+  const potBaseUrl = process.env.YT_DLP_POT_BASE_URL;
+  return {
+    cookies: COOKIES_FILE.length > 0,
+    potBaseUrl: potBaseUrl !== undefined && potBaseUrl.length > 0 ? potBaseUrl : null,
+    workers: workerPoolStatus(),
+  };
 }
 
 function runYtdlp(
@@ -720,6 +905,34 @@ async function waitForStream(stream: ExtractedStream, deadlineMs: number): Promi
   }
 }
 
+export interface CandidateProbeResult {
+  readonly ok: boolean;
+  readonly ms: number;
+  readonly detail: string;
+}
+
+/**
+ * Тестовый прогон кандидата: извлечение + проверка потока Range-запросом.
+ * Не меняет состояние circuit breaker — только диагностика.
+ */
+export async function probeCandidate(id: string, source: string, timeoutMs = 20_000): Promise<CandidateProbeResult> {
+  const candidate = orderedCandidates().find((entry) => entry.id === id);
+  if (candidate === undefined) return { ok: false, ms: 0, detail: `неизвестный кандидат ${id}` };
+  const started = Date.now();
+  try {
+    const stream = await extractFromSource(source, candidate, timeoutMs);
+    const remaining = Math.max(1000, timeoutMs - (Date.now() - started));
+    const probe = await waitForStream(stream, Date.now() + remaining);
+    const ms = Date.now() - started;
+    if (!probe.ok) return { ok: false, ms, detail: `поток недоступен: ${probe.reason}` };
+    return { ok: true, ms, detail: `${stream.title} (${stream.formatId ?? "?"})` };
+  } catch (error) {
+    const ms = Date.now() - started;
+    const message = error instanceof Error ? error.message : String(error);
+    return { ok: false, ms, detail: message.slice(-300) };
+  }
+}
+
 class StreamHttpError extends YtdlpError {
   constructor(
     readonly status: number,
@@ -876,7 +1089,7 @@ export function extractVideoId(url: string): string | undefined {
 export class TrackCache {
   constructor(
     private readonly dir: string,
-    private readonly maxBytes: number,
+    private readonly limitBytes: number,
   ) {}
 
   /** Путь к файлу трека по id, если он уже в кэше. */
@@ -922,14 +1135,60 @@ export class TrackCache {
     );
     const files = stats.filter((s): s is { path: string; size: number; mtimeMs: number } => s !== null);
     let total = files.reduce((sum, f) => sum + f.size, 0);
-    if (total <= this.maxBytes) return;
+    if (total <= this.limitBytes) return;
     const oldest = [...files].sort((a, b) => a.mtimeMs - b.mtimeMs);
     for (const file of oldest) {
-      if (total <= this.maxBytes) break;
+      if (total <= this.limitBytes) break;
       if (file.path === keepPath) continue;
       await rm(file.path, { force: true }).catch(() => undefined);
       total -= file.size;
     }
+  }
+
+  /** Статистика кэша: число файлов, занято байт, лимит. */
+  async stats(): Promise<{ files: number; bytes: number; maxBytes: number }> {
+    let names: string[] = [];
+    try {
+      names = (await readdir(this.dir)).filter((name) => !name.endsWith(".part"));
+    } catch {
+      return { files: 0, bytes: 0, maxBytes: this.limitBytes };
+    }
+    const sizes = await Promise.all(
+      names.map((name) =>
+        stat(join(this.dir, name))
+          .then((st) => st.size)
+          .catch(() => 0),
+      ),
+    );
+    return { files: names.length, bytes: sizes.reduce((sum, size) => sum + size, 0), maxBytes: this.limitBytes };
+  }
+
+  /** Удаляет все готовые файлы кэша (кроме keepPath и активных .part). */
+  async clear(keepPath?: string | null): Promise<{ removed: number; freedBytes: number }> {
+    let names: string[] = [];
+    try {
+      names = await readdir(this.dir);
+    } catch {
+      return { removed: 0, freedBytes: 0 };
+    }
+    const keep = keepPath === undefined || keepPath === null ? null : resolve(keepPath);
+    let removed = 0;
+    let freedBytes = 0;
+    for (const name of names) {
+      if (name.endsWith(".part")) continue;
+      const path = join(this.dir, name);
+      if (keep !== null && resolve(path) === keep) continue;
+      const st = await stat(path).catch(() => null);
+      if (st === null || !st.isFile()) continue;
+      try {
+        await rm(path, { force: true });
+        removed++;
+        freedBytes += st.size;
+      } catch {
+        // файл мог исчезнуть параллельно
+      }
+    }
+    return { removed, freedBytes };
   }
 }
 
@@ -997,8 +1256,12 @@ async function downloadFromPool(source: string, cacheDir: string, timeoutMs: num
   const deadline = started + timeoutMs;
   let currentSource = source;
   let lastError: YtdlpError | null = null;
+  const candidates = orderPlayerCandidates(started);
+  if (candidates.length === 0) {
+    throw new YtdlpError("unknown", "все конфигурации YouTube отключены в админ-панели");
+  }
 
-  for (const candidate of orderPlayerCandidates(started)) {
+  for (const candidate of candidates) {
     if (Date.now() >= deadline) {
       lastError = new YtdlpError("network", `не удалось скачать трек за ${timeoutMs} мс`);
       break;

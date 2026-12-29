@@ -51,6 +51,8 @@ export class MusicController {
   private currentRequestedBy: string | null = null;
   /** Файл текущего трека (в кэше; удаляется вытеснением, не сразу). */
   private currentFile: string | null = null;
+  /** Метаданные текущего трека (для панели/статуса). */
+  private currentTrack: TrackInfo | null = null;
   /** Защита от параллельной загрузки одного трека. */
   private readonly inFlight = new Map<string, Promise<string>>();
   /**
@@ -104,12 +106,14 @@ export class MusicController {
         onFinished: () => {
           void this.deleteFile(this.currentFile);
           this.currentFile = null;
+          this.currentTrack = null;
           this.epoch++; // естественный конец закрывает эпоху этого трека
           void this.playNext();
         },
         onFailed: (_stream, reason) => {
           void this.deleteFile(this.currentFile);
           this.currentFile = null;
+          this.currentTrack = null;
           this.epoch++;
           this.events.onTrackFailed(reason);
           void this.playNext();
@@ -131,7 +135,7 @@ export class MusicController {
     const stream = this.player.nowPlaying;
     if (stream === null || this.currentRequestedBy === null) return null;
     return {
-      track: {
+      track: this.currentTrack ?? {
         id: "",
         title: stream.title,
         durationSec: stream.durationSec,
@@ -140,6 +144,11 @@ export class MusicController {
       requestedBy: this.currentRequestedBy,
       positionLabel: this.player.positionLabel,
     };
+  }
+
+  /** Позиция воспроизведения текущего трека, сек (или null). */
+  get positionSec(): number | null {
+    return this.player.positionSec;
   }
 
   get state(): string {
@@ -173,6 +182,7 @@ export class MusicController {
       this.epoch++;
       this.player.stop();
       this.currentFile = null;
+      this.currentTrack = null;
       this.currentRequestedBy = null;
       this.radioAnchorId = null;
       const epoch = this.epoch;
@@ -216,9 +226,11 @@ export class MusicController {
     if (next === null) {
       // Очередь пуста: просто останавливаем (радио не включаем — это ручное действие).
       this.epoch++;
+      this.loading = false;
       this.player.stop();
       void this.deleteFile(this.currentFile);
       this.currentFile = null;
+      this.currentTrack = null;
       this.currentRequestedBy = null;
       this.radioAnchorId = null;
       this.events.onQueueEmpty();
@@ -227,9 +239,11 @@ export class MusicController {
 
     // Отменяем готовящийся старт (preload/add), он больше не актуален.
     this.epoch++;
+    this.loading = false;
     const epoch = this.epoch;
     this.player.stop();
     this.currentFile = null;
+    this.currentTrack = null;
     // Стартуем следующий трек параллельно: skip() не ждёт скачивание.
     void this.startQueued(next, epoch)
       .catch((error) => {
@@ -250,8 +264,11 @@ export class MusicController {
   /** Полный стоп: останавливает трек и чистит очередь. Возвращает число треков в очереди до очистки. */
   stopAll(): number {
     const cleared = this.queue.clear();
+    this.epoch++;
+    this.loading = false;
     this.player.stop();
     this.currentFile = null;
+    this.currentTrack = null;
     this.currentRequestedBy = null;
     this.radioAnchorId = null;
     return cleared;
@@ -265,6 +282,23 @@ export class MusicController {
     const removed = this.queue.removeAt(position);
     if (removed !== null) this.preloadNext(this.epoch);
     return removed;
+  }
+
+  /** Переставляет трек в очереди (позиции 1-based). */
+  moveInQueue(from: number, to: number): boolean {
+    const moved = this.queue.moveAt(from, to);
+    if (moved) this.preloadNext(this.epoch);
+    return moved;
+  }
+
+  /** Статистика LRU-кэша треков. */
+  cacheStats(): Promise<{ files: number; bytes: number; maxBytes: number }> {
+    return this.cache.stats();
+  }
+
+  /** Очищает кэш треков, сохраняя файл текущего трека. */
+  clearCache(): Promise<{ removed: number; freedBytes: number }> {
+    return this.cache.clear(this.currentFile);
   }
 
   /** Очищает очередь, не трогая текущий трек. Возвращает число убранных треков. */
@@ -405,6 +439,7 @@ export class MusicController {
       return;
     }
     this.currentFile = filePath;
+    this.currentTrack = track;
     this.currentRequestedBy = requestedBy;
     this.lastPlayedId = track.id;
     await this.player.play({
