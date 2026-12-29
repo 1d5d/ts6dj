@@ -33,6 +33,7 @@ FACE_PX = int(round(2 * R_FACE * SCALE))
 #   ring    - full 360-degree polar wrap around the spindle ("little planet")
 #   stretch - whole image resized to the face square, aspect ratio ignored
 RENDER_MODES = ("crop", "contain", "ring", "stretch")
+ALLOWED_FORMATS = frozenset({"JPEG", "PNG", "WEBP"})
 DEFAULT_MODE = "crop"
 
 # Backdrop behind fitted artwork: share of the original brightness.
@@ -109,10 +110,15 @@ def _open_source(data: bytes, max_pixels: int) -> tuple[Image.Image, int, int]:
         image = Image.open(io.BytesIO(data))
     except (UnidentifiedImageError, OSError, ValueError, SyntaxError):
         raise ImageProcessingError(
-            "Не удалось распознать изображение. Поддерживаются JPEG, PNG, WebP, GIF, BMP, TIFF и другие форматы Pillow."
+            "Не удалось распознать изображение. Поддерживаются JPEG, PNG и WebP."
         ) from None
 
     with image:
+        if image.format not in ALLOWED_FORMATS:
+            raise ImageProcessingError(
+                "Неподдерживаемый формат изображения. Поддерживаются JPEG, PNG и WebP.",
+                code="unsupported_format",
+            )
         try:
             source_width, source_height = image.size
         except Exception:  # pragma: no cover - defensive for odd plugins

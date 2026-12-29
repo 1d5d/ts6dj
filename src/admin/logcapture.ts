@@ -1,4 +1,4 @@
-import { appendFileSync } from "node:fs";
+import { appendFileSync, chmodSync, renameSync, rmSync, statSync } from "node:fs";
 import { format } from "node:util";
 
 export interface LogLine {
@@ -13,30 +13,49 @@ export interface LogCaptureOptions {
   readonly maxLines?: number;
   /** Файл для дублирования логов (если задан). */
   readonly file?: string | undefined;
+  /** Максимальный размер файла до ротации, байт. */
+  readonly maxBytes?: number;
+  /** Сколько ротированных копий хранить (0 — только текущий файл). */
+  readonly backups?: number;
 }
 
 type ConsoleMethod = "log" | "info" | "debug" | "warn" | "error";
 type ConsoleFn = (...args: unknown[]) => void;
 
 const MAX_TEXT_LENGTH = 8000;
+const DEFAULT_MAX_BYTES = 10 * 1024 * 1024;
+const DEFAULT_BACKUPS = 5;
+/** Окно и лимит повторов одинаковых подряд строк (защита от флуда лога). */
+const REPEAT_WINDOW_MS = 5_000;
+const REPEAT_LIMIT = 5;
 
 /**
  * Перехватывает console.* и складывает строки в кольцевой буфер (для панели),
- * опционально дублирует в файл. Оригинальный вывод в stdout/stderr сохраняется.
+ * опционально дублирует в файл с ротацией. Оригинальный вывод в stdout/stderr сохраняется.
  */
 export class LogCapture {
   private readonly maxLines: number;
   private readonly file: string | undefined;
+  private readonly maxBytes: number;
+  private readonly backups: number;
   private readonly lines: LogLine[] = [];
   private readonly listeners = new Set<(line: LogLine) => void>();
   private readonly original = new Map<ConsoleMethod, ConsoleFn>();
   private nextId = 1;
   private installed = false;
   private fileBroken = false;
+  private fileSize: number | null = null;
+  private lastKey: string | undefined;
+  private lastLevel: LogLine["level"] = "info";
+  private lastWindowStart = 0;
+  private repeatCount = 0;
+  private suppressedRepeats = 0;
 
   constructor(options: LogCaptureOptions = {}) {
     this.maxLines = Math.max(100, options.maxLines ?? 2000);
     this.file = options.file;
+    this.maxBytes = Math.max(1024, options.maxBytes ?? DEFAULT_MAX_BYTES);
+    this.backups = Math.max(0, Math.floor(options.backups ?? DEFAULT_BACKUPS));
   }
 
   install(): void {
@@ -72,6 +91,32 @@ export class LogCapture {
   record(level: LogLine["level"], args: readonly unknown[]): void {
     let text = format(...args);
     if (text.length > MAX_TEXT_LENGTH) text = `${text.slice(0, MAX_TEXT_LENGTH)}…`;
+    const now = Date.now();
+    const key = `${level}\0${text}`;
+    if (key === this.lastKey && now - this.lastWindowStart < REPEAT_WINDOW_MS) {
+      this.repeatCount++;
+      if (this.repeatCount > REPEAT_LIMIT) {
+        this.suppressedRepeats++;
+        return;
+      }
+    } else {
+      this.flushSuppressed();
+      this.lastKey = key;
+      this.lastLevel = level;
+      this.lastWindowStart = now;
+      this.repeatCount = 1;
+    }
+    this.append(level, text);
+  }
+
+  private flushSuppressed(): void {
+    if (this.suppressedRepeats === 0) return;
+    const count = this.suppressedRepeats;
+    this.suppressedRepeats = 0;
+    this.append(this.lastLevel, `… повторено ещё ${count} раз(а)`);
+  }
+
+  private append(level: LogLine["level"], text: string): void {
     const line: LogLine = { id: this.nextId++, ts: new Date().toISOString(), level, text };
     this.lines.push(line);
     if (this.lines.length > this.maxLines) this.lines.splice(0, this.lines.length - this.maxLines);
@@ -87,11 +132,51 @@ export class LogCapture {
 
   private writeFile(line: LogLine): void {
     if (this.file === undefined || this.fileBroken) return;
+    const file = this.file;
+    const data = `${line.ts} [${line.level}] ${line.text}\n`;
+    const bytes = Buffer.byteLength(data);
     try {
-      appendFileSync(this.file, `${line.ts} [${line.level}] ${line.text}\n`);
+      if (this.fileSize === null) {
+        try {
+          this.fileSize = statSync(file).size;
+          chmodSync(file, 0o600);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") this.fileSize = 0;
+          else throw error;
+        }
+      }
+      if (this.fileSize > 0 && this.fileSize + bytes > this.maxBytes) {
+        this.rotate();
+        this.fileSize = 0;
+      }
+      appendFileSync(file, data, { mode: 0o600 });
+      this.fileSize += bytes;
     } catch (error) {
       this.fileBroken = true;
-      this.original.get("error")?.(`[log] Не удалось писать в ${this.file}:`, (error as Error).message);
+      this.original.get("error")?.(`[log] Не удалось писать в ${file}:`, (error as Error).message);
+    }
+  }
+
+  private rotate(): void {
+    const file = this.file;
+    if (file === undefined) return;
+    if (this.backups === 0) {
+      rmSync(file, { force: true });
+      return;
+    }
+    const oldest = `${file}.${this.backups}`;
+    rmSync(oldest, { force: true });
+    for (let index = this.backups - 1; index >= 1; index--) {
+      try {
+        renameSync(`${file}.${index}`, `${file}.${index + 1}`);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
+    try {
+      renameSync(file, `${file}.1`);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
   }
 

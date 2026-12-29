@@ -8,6 +8,12 @@ a:hover { text-decoration: underline; }
 .muted { color: var(--muted); }
 .error { color: var(--bad); min-height: 1.2em; margin: 8px 0 0; }
 .grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.m-0 { margin: 0; }
+.mt-8 { margin: 8px 0 0; }
+.mb-8 { margin-bottom: 8px; }
+.mb-10 { margin-bottom: 10px; }
+.row-tight { gap: 4px; }
+.restart-pass { width: 160px; }
 
 .login { min-height: 100vh; display: flex; align-items: center; justify-content: center; }
 .login form { width: 320px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 24px; display: flex; flex-direction: column; gap: 10px; }
@@ -88,7 +94,7 @@ export const appHtml = `<!doctype html>
 <div id="login" class="login hidden">
   <form id="login-form">
     <h1>ts6dj</h1>
-    <p class="muted" style="margin:0">Вход в админ-панель</p>
+    <p class="muted m-0">Вход в админ-панель</p>
     <input id="login-user" autocomplete="username" placeholder="Логин" required>
     <input id="login-pass" type="password" autocomplete="current-password" placeholder="Пароль" required>
     <button type="submit">Войти</button>
@@ -121,7 +127,7 @@ export const appHtml = `<!doctype html>
           <input id="vol-step" type="number" min="1" max="100" step="1" value="5" aria-label="Шаг изменения громкости">
         </label>
       </div>
-      <label class="row" style="gap:4px"><input id="radio" type="checkbox"> радио</label>
+      <label class="row row-tight"><input id="radio" type="checkbox"> радио</label>
       <button id="logout-btn" title="Выйти">Выйти</button>
     </div>
   </header>
@@ -146,7 +152,7 @@ export const appHtml = `<!doctype html>
           </select>
           <button type="submit">Добавить</button>
         </form>
-        <p id="add-status" class="muted" style="margin:8px 0 0"></p>
+        <p id="add-status" class="muted mt-8"></p>
       </div>
       <div class="card">
         <h2>Поиск</h2>
@@ -154,12 +160,12 @@ export const appHtml = `<!doctype html>
           <input id="search-input" class="grow" placeholder="Запрос для поиска на YouTube">
           <button type="submit">Найти</button>
         </form>
-        <p id="search-status" class="muted" style="margin:8px 0 0"></p>
+        <p id="search-status" class="muted mt-8"></p>
         <div id="search-results"></div>
       </div>
       <div class="card">
         <h2>Очередь <span id="queue-count" class="muted"></span></h2>
-        <div class="row" style="margin-bottom:8px">
+        <div class="row mb-8">
           <button id="clear-queue">Очистить очередь</button>
         </div>
         <table>
@@ -171,9 +177,9 @@ export const appHtml = `<!doctype html>
 
     <section id="tab-logs" class="tab hidden">
       <div class="card">
-        <div class="row" style="margin-bottom:10px">
-          <h2 style="margin:0" class="grow">Логи</h2>
-          <label class="row" style="gap:4px"><input id="log-follow" type="checkbox" checked> следовать</label>
+        <div class="row mb-10">
+          <h2 class="grow m-0">Логи</h2>
+          <label class="row row-tight"><input id="log-follow" type="checkbox" checked> следовать</label>
           <button id="log-refresh">Обновить</button>
         </div>
         <div id="logs"></div>
@@ -183,7 +189,7 @@ export const appHtml = `<!doctype html>
     <section id="tab-players" class="tab hidden">
       <div class="card">
         <h2>Пул конфигураций YouTube</h2>
-        <div class="row" style="margin-bottom:10px">
+        <div class="row mb-10">
           <button id="players-reset-all">Сбросить все breaker</button>
           <button id="players-refresh">Обновить</button>
         </div>
@@ -225,9 +231,10 @@ export const appHtml = `<!doctype html>
         <h2>Обслуживание</h2>
         <div class="row">
           <button id="cache-clear">Очистить кэш треков</button>
+          <input id="restart-pass" class="restart-pass" type="password" autocomplete="current-password" placeholder="Пароль для перезапуска" aria-label="Пароль для перезапуска">
           <button id="restart-btn">Перезапустить бота</button>
         </div>
-        <p id="maintenance-status" class="muted" style="margin:8px 0 0"></p>
+        <p id="maintenance-status" class="muted mt-8"></p>
       </div>
     </section>
   </main>
@@ -260,6 +267,18 @@ export const appJs = `'use strict';
   }
   function thumbUrl(id) {
     return '/api/thumb/' + encodeURIComponent(id);
+  }
+  function safeHref(raw) {
+    if (typeof raw !== 'string' || !raw) return '';
+    try {
+      var u = new URL(raw, window.location.origin);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+      return u.href;
+    } catch (e) { return ''; }
+  }
+  function safeInt(v) {
+    var n = Number(v);
+    return Number.isFinite(n) ? Math.trunc(n) : 0;
   }
   function thumbHtml(id, cls) {
     if (!id) return '';
@@ -388,14 +407,16 @@ export const appJs = `'use strict';
       return;
     }
     $('queue-body').innerHTML = d.queue.map(function (q) {
-      var title = q.webpageUrl
-        ? '<a href="' + esc(q.webpageUrl) + '" target="_blank" rel="noopener">' + esc(q.title) + '</a>'
+      var href = safeHref(q.webpageUrl);
+      var title = href
+        ? '<a href="' + esc(href) + '" target="_blank" rel="noopener noreferrer">' + esc(q.title) + '</a>'
         : esc(q.title);
-      return '<tr><td>' + q.position + '</td><td><div class="q-title">' + thumbHtml(q.id, 'thumb-queue') + '<span class="grow">' + title + '</span></div></td><td>' + fmtDuration(q.durationSec) + '</td><td>' + esc(q.requestedBy) + '</td>' +
+      var pos = safeInt(q.position);
+      return '<tr><td>' + pos + '</td><td><div class="q-title">' + thumbHtml(q.id, 'thumb-queue') + '<span class="grow">' + title + '</span></div></td><td>' + fmtDuration(q.durationSec) + '</td><td>' + esc(q.requestedBy) + '</td>' +
         '<td class="actions">' +
-        '<button data-act="up" data-pos="' + q.position + '" title="Выше"' + (q.position <= 1 ? ' disabled' : '') + '>↑</button>' +
-        '<button data-act="down" data-pos="' + q.position + '" title="Ниже"' + (q.position >= d.queue.length ? ' disabled' : '') + '>↓</button>' +
-        '<button data-act="remove" data-pos="' + q.position + '" title="Удалить">✕</button>' +
+        '<button data-act="up" data-pos="' + pos + '" title="Выше"' + (pos <= 1 ? ' disabled' : '') + '>↑</button>' +
+        '<button data-act="down" data-pos="' + pos + '" title="Ниже"' + (pos >= d.queue.length ? ' disabled' : '') + '>↓</button>' +
+        '<button data-act="remove" data-pos="' + pos + '" title="Удалить">✕</button>' +
         '</td></tr>';
     }).join('');
   }
@@ -432,9 +453,9 @@ export const appJs = `'use strict';
     if (state.searchResults.length === 0) { $('search-results').innerHTML = ''; return; }
     $('search-results').innerHTML = state.searchResults.map(function (t, i) {
       return '<div class="search-row">' + thumbHtml(t.id, 'thumb-search') + '<span class="grow">' + esc(t.title) + ' <span class="muted">[' + fmtDuration(t.durationSec) + ']</span></span>' +
-        '<button data-sact="normal" data-i="' + i + '">В очередь</button>' +
-        '<button data-sact="next" data-i="' + i + '">Следующим</button>' +
-        '<button data-sact="now" data-i="' + i + '">Сейчас</button></div>';
+        '<button data-sact="normal" data-i="' + safeInt(i) + '">В очередь</button>' +
+        '<button data-sact="next" data-i="' + safeInt(i) + '">Следующим</button>' +
+        '<button data-sact="now" data-i="' + safeInt(i) + '">Сейчас</button></div>';
     }).join('');
   }
   $('search-form').addEventListener('submit', function (ev) {
@@ -690,8 +711,12 @@ export const appJs = `'use strict';
     }).catch(function (err) { $('maintenance-status').textContent = 'Ошибка: ' + err.message; });
   });
   $('restart-btn').addEventListener('click', function () {
+    var passInput = $('restart-pass');
+    var password = passInput.value;
+    if (!password) { $('maintenance-status').textContent = 'Введите пароль для перезапуска'; passInput.focus(); return; }
     if (!confirm('Перезапустить бота? Процесс завершится; если он запущен в Docker с restart-политикой, контейнер поднимется заново.')) return;
-    api('POST', '/api/bot/restart').then(function () {
+    api('POST', '/api/bot/restart', { password: password }).then(function () {
+      passInput.value = '';
       $('maintenance-status').textContent = 'Перезапуск…';
     }).catch(function (err) { $('maintenance-status').textContent = 'Ошибка: ' + err.message; });
   });

@@ -8,6 +8,26 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 256
+    ulimits:
+      nofile:
+        soft: 4096
+        hard: 8192
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "node", "-e", "if (!process.env.ADMIN_USER || !process.env.ADMIN_PASSWORD) process.exit(0); fetch('http://127.0.0.1:' + (process.env.ADMIN_PORT || '8080') + '/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
     env_file: .env
     depends_on:
       bgutil-provider:
@@ -34,12 +54,23 @@ services:
       - YT_DLP_COOKIES=/app/cookies.txt
       # Сервер PO-токенов (bgutil): плагин yt-dlp забирает токены отсюда
       - YT_DLP_POT_BASE_URL=http://bgutil-provider:4416
-      # Внутри контейнера панель слушает 0.0.0.0 (иначе проброс порта не работает);
-      # доступ снаружи управляется ADMIN_PUBLISH выше.
+      # Внутри контейнера панель слушает 0.0.0.0 (иначе проброс порта и Caddy не работают);
+      # порт публикуется только на localhost хоста через ADMIN_PUBLISH, а наружу — только Caddy.
       - ADMIN_BIND=0.0.0.0
+      - ADMIN_ALLOW_INSECURE=${ADMIN_ALLOW_INSECURE:-1}
+      - ADMIN_BEHIND_PROXY=${ADMIN_BEHIND_PROXY:-0}
+      - ADMIN_TRUSTED_PROXIES=${ADMIN_TRUSTED_PROXIES:-172.30.0.0/24}
+      - ADMIN_PUBLIC_ORIGIN=${ADMIN_PUBLIC_ORIGIN:-}
+      - ADMIN_ALLOW_RESTART=${ADMIN_ALLOW_RESTART:-1}
       - LOG_FILE=${LOG_FILE:-/app/data/bot.log}
+      - LOG_MAX_MB=${LOG_MAX_MB:-10}
+      - LOG_BACKUPS=${LOG_BACKUPS:-5}
       # Генератор аватарки-пластинки (внутренняя сеть Docker, порт наружу не открыт)
       - VINYL_PREVIEW_URL=${VINYL_PREVIEW_URL:-http://vinyl-preview:8000}
+    networks:
+      - proxy
+      - egress
+      - vinyl
 
   # Рендер превью трека на виниловой пластинке (режим выбирается в админке).
   vinyl-preview:
@@ -54,19 +85,84 @@ services:
     read_only: true
     tmpfs:
       - /tmp
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 128
+    ulimits:
+      nofile:
+        soft: 1024
+        hard: 2048
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
+    environment:
+      - VINYL_MAX_PIXELS=${VINYL_MAX_PIXELS:-16000000}
+      - VINYL_MAX_CONCURRENCY=${VINYL_MAX_CONCURRENCY:-2}
+      - VINYL_MAX_CONNECTIONS=${VINYL_MAX_CONNECTIONS:-16}
+    networks:
+      - vinyl
 
   # Генератор PO Token (Proof of Origin) для YouTube/BotGuard.
   # С токенами yt-dlp не запускает JS-решатель на каждый трек: холодный старт ~2-3 с вместо ~9 с.
   bgutil-provider:
-    image: brainicism/bgutil-ytdlp-pot-provider:latest
+    image: brainicism/bgutil-ytdlp-pot-provider:2.0.2@sha256:d7d34108b76e52c7d3b575fe9e797e4bf41c1b2a08f80c5292eff6f851ce8472
     container_name: bgutil-provider
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 128
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
     volumes:
       - bgutil-cache:/home/bgutil
+    networks:
+      - egress
+
+  # Reverse-proxy с автоматическим HTTPS. Включается профилем:
+  #   docker compose --profile caddy up -d
+  # Задайте ADMIN_DOMAIN (DNS на этот сервер) и ADMIN_BEHIND_PROXY=1.
+  caddy:
+    image: caddy:2.10.2-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d
+    profiles: ["caddy"]
+    container_name: ts6dj-caddy
+    restart: unless-stopped
+    depends_on:
+      - ts6dj
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    read_only: true
+    tmpfs:
+      - /tmp
+    mem_limit: 64m
+    cpus: 0.25
+    pids_limit: 64
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
+    ports:
+      - "${CADDY_HTTP_PORT:-80}:80"
+      - "${CADDY_HTTPS_PORT:-443}:443"
+    environment:
+      - ADMIN_DOMAIN=${ADMIN_DOMAIN:-admin.example.com}
+      - ADMIN_UPSTREAM=${ADMIN_UPSTREAM:-ts6dj:8080}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      - proxy
 
 volumes:
   ts6dj-data:
@@ -75,3 +171,16 @@ volumes:
     name: yt-dlp-cache
   bgutil-cache:
     name: bgutil-cache
+  caddy-data:
+    name: ts6dj-caddy-data
+  caddy-config:
+    name: ts6dj-caddy-config
+
+networks:
+  proxy:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+  egress: {}
+  vinyl:
+    internal: true

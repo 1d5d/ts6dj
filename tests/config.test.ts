@@ -8,6 +8,17 @@ const KEYS = [
   "AVATAR_VINYL_MODE",
   "AVATAR_NOW_PLAYING",
   "AVATAR_DEFAULT_FILE",
+  "ADMIN_BEHIND_PROXY",
+  "ADMIN_TRUSTED_PROXIES",
+  "ADMIN_PUBLIC_ORIGIN",
+  "ADMIN_ALLOW_INSECURE",
+  "ADMIN_ALLOW_RESTART",
+  "ADMIN_TLS_CERT",
+  "ADMIN_TLS_KEY",
+  "LOG_MAX_MB",
+  "LOG_BACKUPS",
+  "YTDLP_MAX_QUEUE",
+  "YTDLP_MAX_DOWNLOADS",
 ] as const;
 
 const saved = new Map<string, string | undefined>();
@@ -69,5 +80,41 @@ describe("конфигурация аватарки", () => {
   it("отклоняет неизвестный режим пластинки", () => {
     process.env["AVATAR_VINYL_MODE"] = "bogus";
     expect(() => loadConfig()).toThrow(/AVATAR_VINYL_MODE.*crop, contain, ring, stretch/);
+  });
+});
+
+describe("конфигурация безопасности админ-панели", () => {
+  it("использует безопасные значения по умолчанию", () => {
+    const config = loadConfig();
+    expect(config.adminBehindProxy).toBe(false);
+    expect(config.adminTrustedProxies).toEqual([]);
+    expect(config.adminPublicOrigin).toBeUndefined();
+    expect(config.adminAllowInsecure).toBe(false);
+    expect(config.adminAllowRestart).toBe(true);
+    expect(config.logMaxBytes).toBe(10 * 1024 * 1024);
+    expect(config.logBackups).toBe(5);
+  });
+
+  it("читает ADMIN_* и нормализует origin/список прокси", () => {
+    process.env["ADMIN_BEHIND_PROXY"] = "1";
+    process.env["ADMIN_TRUSTED_PROXIES"] = "172.30.0.0/24, 127.0.0.1";
+    process.env["ADMIN_PUBLIC_ORIGIN"] = "https://admin.example.com/some/path";
+    process.env["ADMIN_ALLOW_INSECURE"] = "true";
+    process.env["ADMIN_ALLOW_RESTART"] = "0";
+    process.env["LOG_MAX_MB"] = "20";
+    process.env["LOG_BACKUPS"] = "0";
+    const config = loadConfig();
+    expect(config.adminBehindProxy).toBe(true);
+    expect(config.adminTrustedProxies).toEqual(["172.30.0.0/24", "127.0.0.1"]);
+    expect(config.adminPublicOrigin).toBe("https://admin.example.com");
+    expect(config.adminAllowInsecure).toBe(true);
+    expect(config.adminAllowRestart).toBe(false);
+    expect(config.logMaxBytes).toBe(20 * 1024 * 1024);
+    expect(config.logBackups).toBe(0);
+  });
+
+  it("отклоняет некорректный ADMIN_PUBLIC_ORIGIN", () => {
+    process.env["ADMIN_PUBLIC_ORIGIN"] = "ftp://admin.example.com";
+    expect(() => loadConfig()).toThrow(/ADMIN_PUBLIC_ORIGIN/);
   });
 });

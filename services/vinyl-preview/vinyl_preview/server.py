@@ -46,8 +46,9 @@ class ServerConfig:
     host: str = "127.0.0.1"
     port: int = 8000
     max_upload_bytes: int = 25 * 1024 * 1024
-    max_pixels: int = 80_000_000
-    max_concurrency: int = 4
+    max_pixels: int = 16_000_000
+    max_concurrency: int = 2
+    max_connections: int = 16
 
     @classmethod
     def from_env(cls) -> "ServerConfig":
@@ -55,8 +56,9 @@ class ServerConfig:
             host=os.environ.get("HOST", "127.0.0.1"),
             port=_env_int("PORT", 8000, 1, 65535),
             max_upload_bytes=_env_int("VINYL_MAX_UPLOAD_MB", 25, 1, 512) * 1024 * 1024,
-            max_pixels=_env_int("VINYL_MAX_PIXELS", 80_000_000, 1_000_000, 500_000_000),
-            max_concurrency=_env_int("VINYL_MAX_CONCURRENCY", 4, 1, 64),
+            max_pixels=_env_int("VINYL_MAX_PIXELS", 16_000_000, 1_000_000, 100_000_000),
+            max_concurrency=_env_int("VINYL_MAX_CONCURRENCY", 2, 1, 64),
+            max_connections=_env_int("VINYL_MAX_CONNECTIONS", 16, 1, 256),
         )
 
 
@@ -78,12 +80,30 @@ class RequestError(Exception):
 class VinylHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
-    request_queue_size = 64
+    request_queue_size = 16
 
     def __init__(self, config: ServerConfig) -> None:
         self.config = config
         self.render_slots = threading.BoundedSemaphore(config.max_concurrency)
+        self._connections = threading.BoundedSemaphore(config.max_connections)
         super().__init__((config.host, config.port), VinylRequestHandler)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._connections.acquire(blocking=False):
+            # Перегрузка: не создаём поток и сразу закрываем соединение.
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._connections.release()
+            raise
+
+    def shutdown_request(self, request: Any) -> None:
+        try:
+            super().shutdown_request(request)
+        finally:
+            self._connections.release()
 
 
 def _requested_mode(raw: Any) -> str:
@@ -98,6 +118,7 @@ class VinylRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "VinylPreview"
     sys_version = ""
+    timeout = 15.0
     server: VinylHTTPServer
 
     # ------------------------------------------------------------------ utils

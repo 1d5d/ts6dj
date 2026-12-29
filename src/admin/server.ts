@@ -29,15 +29,28 @@ import {
 import type { AvatarModeChangeResult, AvatarRuntimeStatus } from "../avatarManager.js";
 import { Auth } from "./auth.js";
 import type { LogCapture, LogLine } from "./logcapture.js";
+import { resolveClientIp, isHttpsRequest } from "./net.js";
+import { RateLimiter } from "./ratelimit.js";
 import { appCss, appHtml, appJs } from "./ui.js";
 
 const ADMIN_REQUESTER = "админ-панель";
 const DEFAULT_PROBE_SOURCE = "https://www.youtube.com/watch?v=A2VpR8HahKc";
 const MAX_BODY_BYTES = 64 * 1024;
 const THUMB_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
-const THUMB_CACHE_MAX = 200;
+const YOUTUBE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const MAX_TITLE_LENGTH = 300;
+const MAX_SEARCH_QUERY_LENGTH = 200;
+const THUMB_CACHE_MAX = 100;
+const THUMB_CACHE_MAX_BYTES = 32 * 1024 * 1024;
 const THUMB_MAX_BYTES = 512 * 1024;
 const THUMB_TIMEOUT_MS = 5000;
+const THUMB_ALLOWED_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+const MAX_ACTIVE_THUMB_FETCHES = 8;
+const MAX_CONCURRENT_PROBES = 2;
+const MAX_SSE_PER_SESSION = 2;
+const MAX_SSE_GLOBAL = 20;
+const MAX_PENDING_SSE_BYTES = 1024 * 1024;
+const MAX_PENDING_SSE_CHUNKS = 5000;
 
 export interface AdminDeps {
   readonly config: Config;
@@ -59,6 +72,36 @@ export interface AdminServer {
   close(): Promise<void>;
 }
 
+interface AdminRuntime {
+  readonly auth: Auth;
+  readonly useTls: boolean;
+  readonly trustedProxies: readonly string[];
+  readonly behindProxy: boolean;
+  readonly publicOrigin: string | undefined;
+  readonly limiters: {
+    readonly api: RateLimiter;
+    readonly login: RateLimiter;
+    readonly search: RateLimiter;
+    readonly queueAdd: RateLimiter;
+    readonly thumb: RateLimiter;
+    readonly playersTest: RateLimiter;
+    readonly avatarMode: RateLimiter;
+    readonly restart: RateLimiter;
+  };
+  activeProbes: number;
+  activeSseTotal: number;
+  readonly activeSseBySession: Map<string, number>;
+}
+
+function enforceLimit(limiter: RateLimiter, key: string, res: ServerResponse): boolean {
+  const result = limiter.take(key);
+  if (result.allowed) return true;
+  sendError(res, 429, "слишком много запросов, попробуйте позже", {
+    "Retry-After": String(result.retryAfterSec),
+  });
+  return false;
+}
+
 interface ProbeTask {
   status: "running" | "done";
   result?: CandidateProbeResult | undefined;
@@ -72,6 +115,56 @@ interface CachedThumb {
 const probeTasks = new Map<string, ProbeTask>();
 const thumbCache = new Map<string, CachedThumb>();
 const thumbInFlight = new Map<string, Promise<CachedThumb | null>>();
+let thumbCacheBytes = 0;
+let activeThumbFetches = 0;
+
+async function readResponseLimited(response: Response, maxBytes: number): Promise<Buffer | null> {
+  const rawLength = response.headers.get("content-length");
+  if (rawLength !== null) {
+    const length = Number.parseInt(rawLength, 10);
+    if (Number.isFinite(length) && length > maxBytes) {
+      await response.body?.cancel().catch(() => undefined);
+      return null;
+    }
+  }
+  if (response.body === null) return null;
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value === undefined) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return null;
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } catch {
+    await reader.cancel().catch(() => undefined);
+    return null;
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // поток уже закрыт
+    }
+  }
+  return total === 0 ? null : Buffer.concat(chunks, total);
+}
+
+function evictThumbCache(): void {
+  while (thumbCache.size > THUMB_CACHE_MAX || thumbCacheBytes > THUMB_CACHE_MAX_BYTES) {
+    const oldestKey = thumbCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = thumbCache.get(oldestKey);
+    if (oldest !== undefined) thumbCacheBytes = Math.max(0, thumbCacheBytes - oldest.data.length);
+    thumbCache.delete(oldestKey);
+  }
+}
 
 async function fetchThumbnail(id: string): Promise<CachedThumb | null> {
   const cached = thumbCache.get(id);
@@ -83,35 +176,44 @@ async function fetchThumbnail(id: string): Promise<CachedThumb | null> {
   }
   const pending = thumbInFlight.get(id);
   if (pending !== undefined) return pending;
+  if (activeThumbFetches >= MAX_ACTIVE_THUMB_FETCHES) return null;
 
+  activeThumbFetches++;
   const promise = (async (): Promise<CachedThumb | null> => {
-    for (const file of ["mqdefault.jpg", "hqdefault.jpg"]) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), THUMB_TIMEOUT_MS);
-      try {
-        const response = await fetch(`https://i.ytimg.com/vi/${id}/${file}`, {
-          signal: controller.signal,
-        });
-        if (!response.ok) continue;
-        const contentType = (response.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
-        if (!contentType.startsWith("image/")) continue;
-        const data = Buffer.from(await response.arrayBuffer());
-        if (data.length === 0 || data.length > THUMB_MAX_BYTES) continue;
-        const entry: CachedThumb = { contentType, data };
-        thumbCache.set(id, entry);
-        while (thumbCache.size > THUMB_CACHE_MAX) {
-          const oldest = thumbCache.keys().next().value;
-          if (oldest === undefined) break;
-          thumbCache.delete(oldest);
+    try {
+      for (const file of ["mqdefault.jpg", "hqdefault.jpg"]) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), THUMB_TIMEOUT_MS);
+        try {
+          const response = await fetch(`https://i.ytimg.com/vi/${id}/${file}`, {
+            signal: controller.signal,
+          });
+          if (!response.ok) {
+            await response.body?.cancel().catch(() => undefined);
+            continue;
+          }
+          const contentType = (response.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+          if (!THUMB_ALLOWED_TYPES.has(contentType)) {
+            await response.body?.cancel().catch(() => undefined);
+            continue;
+          }
+          const data = await readResponseLimited(response, THUMB_MAX_BYTES);
+          if (data === null) continue;
+          const entry: CachedThumb = { contentType, data };
+          thumbCache.set(id, entry);
+          thumbCacheBytes += data.length;
+          evictThumbCache();
+          return entry;
+        } catch {
+          // Пробуем следующий размер; при неудаче всех — 404.
+        } finally {
+          clearTimeout(timer);
         }
-        return entry;
-      } catch {
-        // Пробуем следующий размер; при неудаче всех — 404.
-      } finally {
-        clearTimeout(timer);
       }
+      return null;
+    } finally {
+      activeThumbFetches = Math.max(0, activeThumbFetches - 1);
     }
-    return null;
   })();
 
   thumbInFlight.set(id, promise);
@@ -122,7 +224,13 @@ async function fetchThumbnail(id: string): Promise<CachedThumb | null> {
   }
 }
 
-async function handleThumbnail(idRaw: string, res: ServerResponse): Promise<void> {
+async function handleThumbnail(
+  idRaw: string,
+  res: ServerResponse,
+  runtime: AdminRuntime,
+  ip: string,
+): Promise<void> {
+  if (!enforceLimit(runtime.limiters.thumb, ip, res)) return;
   let id: string;
   try {
     id = decodeURIComponent(idRaw);
@@ -152,7 +260,7 @@ function isLoopback(bind: string): boolean {
   return bind === "127.0.0.1" || bind === "::1" || bind === "localhost";
 }
 
-function setSecurityHeaders(res: ServerResponse): void {
+function setSecurityHeaders(res: ServerResponse, secure: boolean): void {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("X-Frame-Options", "DENY");
   res.setHeader("Referrer-Policy", "no-referrer");
@@ -160,6 +268,10 @@ function setSecurityHeaders(res: ServerResponse): void {
     "Content-Security-Policy",
     "default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
   );
+  res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()");
+  res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+  res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+  if (secure) res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
   res.setHeader("Cache-Control", "no-store");
 }
 
@@ -185,15 +297,38 @@ function sendText(res: ServerResponse, status: number, contentType: string, body
 
 type JsonBodyResult =
   | { readonly ok: true; readonly value: Record<string, unknown> }
-  | { readonly ok: false; readonly status: number; readonly error: string };
+  | { readonly ok: false; readonly status: number; readonly error: string; readonly close?: boolean };
+
+function sendBodyError(res: ServerResponse, body: Extract<JsonBodyResult, { ok: false }>): void {
+  sendError(res, body.status, body.error, body.close === true ? { Connection: "close" } : {});
+}
 
 async function readJsonObject(req: IncomingMessage): Promise<JsonBodyResult> {
+  const contentType = req.headers["content-type"];
+  const mediaType = (Array.isArray(contentType) ? (contentType[0] ?? "") : (contentType ?? ""))
+    .split(";")[0]
+    ?.trim()
+    .toLowerCase();
+  const rawLength = req.headers["content-length"];
+  const declaredLength =
+    rawLength === undefined
+      ? 0
+      : Number.parseInt(Array.isArray(rawLength) ? (rawLength[0] ?? "") : rawLength, 10);
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_BODY_BYTES) {
+    return { ok: false, status: 413, error: "тело запроса слишком большое", close: true };
+  }
+  const hasBody = req.headers["transfer-encoding"] !== undefined || (Number.isFinite(declaredLength) && declaredLength > 0);
+  if (hasBody && mediaType !== "application/json") {
+    return { ok: false, status: 415, error: "ожидался Content-Type application/json", close: true };
+  }
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
     size += buffer.length;
-    if (size > MAX_BODY_BYTES) return { ok: false, status: 413, error: "тело запроса слишком большое" };
+    if (size > MAX_BODY_BYTES) {
+      return { ok: false, status: 413, error: "тело запроса слишком большое", close: true };
+    }
     chunks.push(buffer);
   }
   if (size === 0) return { ok: true, value: {} };
@@ -208,15 +343,23 @@ async function readJsonObject(req: IncomingMessage): Promise<JsonBodyResult> {
   }
 }
 
-/** Защита от CSRF: кастомный заголовок + совпадение Origin с Host, если Origin передан. */
-function checkCsrf(req: IncomingMessage): boolean {
+/** Защита от CSRF: кастомный заголовок, Sec-Fetch-Site и совпадение Origin. */
+function checkCsrf(req: IncomingMessage, publicOrigin: string | undefined): boolean {
   if (req.headers["x-requested-with"] !== "ts6dj-admin") return false;
+  const fetchSite = req.headers["sec-fetch-site"];
+  if (fetchSite !== undefined) {
+    const value = Array.isArray(fetchSite) ? fetchSite[0] : fetchSite;
+    const normalized = value?.trim().toLowerCase();
+    if (normalized !== "same-origin" && normalized !== "none") return false;
+  }
   const origin = req.headers.origin;
   if (origin === undefined) return true;
-  const host = req.headers.host;
-  if (host === undefined) return false;
   try {
-    return new URL(origin).host === host;
+    const parsed = new URL(origin);
+    if (publicOrigin !== undefined && parsed.origin === publicOrigin) return true;
+    const host = req.headers.host;
+    if (host === undefined) return false;
+    return parsed.host === host;
   } catch {
     return false;
   }
@@ -238,33 +381,69 @@ function parseMode(value: unknown): PlayMode {
 function parseTrackInfo(value: unknown): TrackInfo | null {
   if (typeof value !== "object" || value === null) return null;
   const obj = value as Record<string, unknown>;
-  const id = obj["id"];
-  const title = obj["title"];
+  const idRaw = obj["id"];
+  const titleRaw = obj["title"];
   const webpageUrl = obj["webpageUrl"];
-  if (typeof id !== "string" || id.length === 0) return null;
-  if (typeof title !== "string" || title.length === 0) return null;
-  if (typeof webpageUrl !== "string" || !/^https?:\/\//i.test(webpageUrl)) return null;
+  if (typeof idRaw !== "string" || !YOUTUBE_ID_RE.test(idRaw)) return null;
+  if (typeof titleRaw !== "string") return null;
+  const title = titleRaw.trim();
+  if (title.length === 0) return null;
+  if (typeof webpageUrl !== "string" || !/^https?:\/\//i.test(webpageUrl) || !isYouTubeUrl(webpageUrl)) {
+    return null;
+  }
   const durationRaw = obj["durationSec"];
-  const durationSec = typeof durationRaw === "number" && Number.isFinite(durationRaw) ? durationRaw : null;
+  const durationSec =
+    typeof durationRaw === "number" && Number.isFinite(durationRaw) && durationRaw >= 0
+      ? durationRaw
+      : null;
   const uploaderRaw = obj["uploader"];
-  const uploader = typeof uploaderRaw === "string" ? uploaderRaw : undefined;
-  return { id, title, durationSec, webpageUrl, uploader };
+  const uploader =
+    typeof uploaderRaw === "string" && uploaderRaw.trim().length > 0
+      ? uploaderRaw.trim().slice(0, 100)
+      : undefined;
+  return {
+    id: idRaw,
+    title: title.slice(0, MAX_TITLE_LENGTH),
+    durationSec,
+    webpageUrl,
+    uploader,
+  };
 }
 
-async function handleLogin(deps: AdminDeps, auth: Auth, req: IncomingMessage, res: ServerResponse): Promise<void> {
+function requestIsSecure(req: IncomingMessage, runtime: AdminRuntime): boolean {
+  if (runtime.useTls) return true;
+  if (!runtime.behindProxy) return false;
+  return isHttpsRequest(req, false, runtime.trustedProxies);
+}
+
+async function handleLogin(
+  deps: AdminDeps,
+  runtime: AdminRuntime,
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<void> {
+  void deps;
+  const ip = resolveClientIp(req, runtime.trustedProxies);
+  if (!enforceLimit(runtime.limiters.login, ip, res)) return;
   const body = await readJsonObject(req);
-  if (!body.ok) return sendError(res, body.status, body.error);
+  if (!body.ok) return sendBodyError(res, body);
   const user = typeof body.value["user"] === "string" ? body.value["user"] : "";
   const password = typeof body.value["password"] === "string" ? body.value["password"] : "";
-  const ip = req.socket.remoteAddress ?? "unknown";
-  const result = auth.login(user, password, ip);
+  const result = runtime.auth.login(user, password, ip);
   if (!result.ok) {
+    console.warn(`[admin] вход не удался ip=${ip} status=${result.status}`);
     const headers: Record<string, string> =
       result.retryAfterSec !== undefined ? { "Retry-After": String(result.retryAfterSec) } : {};
     return sendError(res, result.status, result.error, headers);
   }
-  void deps;
-  sendJson(res, 200, { ok: true }, { "Set-Cookie": auth.cookieHeader(result.token, result.maxAgeSec) });
+  console.log(`[admin] вход выполнен ip=${ip}`);
+  const secure = requestIsSecure(req, runtime);
+  sendJson(
+    res,
+    200,
+    { ok: true },
+    { "Set-Cookie": runtime.auth.cookieHeader(result.token, result.maxAgeSec, secure) },
+  );
 }
 
 async function handleState(deps: AdminDeps, res: ServerResponse): Promise<void> {
@@ -340,9 +519,19 @@ async function handleState(deps: AdminDeps, res: ServerResponse): Promise<void> 
   });
 }
 
-async function handleSearch(deps: AdminDeps, url: URL, res: ServerResponse): Promise<void> {
+async function handleSearch(
+  deps: AdminDeps,
+  url: URL,
+  res: ServerResponse,
+  runtime: AdminRuntime,
+  ip: string,
+): Promise<void> {
+  if (!enforceLimit(runtime.limiters.search, ip, res)) return;
   const query = (url.searchParams.get("q") ?? "").trim();
   if (query.length === 0) return sendError(res, 400, "пустой запрос");
+  if (query.length > MAX_SEARCH_QUERY_LENGTH || /[\u0000-\u001f\u007f]/.test(query)) {
+    return sendError(res, 400, "слишком длинный или некорректный запрос");
+  }
   if (isYouTubeUrl(query)) {
     return sendJson(res, 200, {
       results: [],
@@ -353,9 +542,16 @@ async function handleSearch(deps: AdminDeps, url: URL, res: ServerResponse): Pro
   sendJson(res, 200, { results });
 }
 
-async function handleQueueAdd(deps: AdminDeps, req: IncomingMessage, res: ServerResponse): Promise<void> {
+async function handleQueueAdd(
+  deps: AdminDeps,
+  req: IncomingMessage,
+  res: ServerResponse,
+  runtime: AdminRuntime,
+  ip: string,
+): Promise<void> {
+  if (!enforceLimit(runtime.limiters.queueAdd, ip, res)) return;
   const body = await readJsonObject(req);
-  if (!body.ok) return sendError(res, body.status, body.error);
+  if (!body.ok) return sendBodyError(res, body);
   const mode = parseMode(body.value["mode"]);
   const controller = requireController(deps, res);
   if (controller === null) return;
@@ -379,6 +575,20 @@ async function handleQueueAdd(deps: AdminDeps, req: IncomingMessage, res: Server
     return sendError(res, 400, "укажите ссылку или запрос");
   }
   const source = sourceRaw.trim();
+  if (/[\u0000-\u001f\u007f]/.test(source)) {
+    return sendError(res, 400, "некорректный запрос");
+  }
+  if (!isYouTubeUrl(source)) {
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(source)) {
+      return sendError(res, 400, "разрешены только ссылки YouTube");
+    }
+    if (source.startsWith("-")) {
+      return sendError(res, 400, "некорректный поисковый запрос");
+    }
+    if (source.length > MAX_SEARCH_QUERY_LENGTH) {
+      return sendError(res, 400, "слишком длинный запрос");
+    }
+  }
 
   if (isYouTubeUrl(source) && isPlaylistUrl(source)) {
     const tracks = await resolvePlaylist(source, deps.config.playlistMax);
@@ -409,7 +619,7 @@ async function handleQueueMutation(
   res: ServerResponse,
 ): Promise<void> {
   const body = await readJsonObject(req);
-  if (!body.ok) return sendError(res, body.status, body.error);
+  if (!body.ok) return sendBodyError(res, body);
   const controller = requireController(deps, res);
   if (controller === null) return;
 
@@ -440,7 +650,7 @@ async function handleQueueMutation(
 
 async function handlePlayer(deps: AdminDeps, req: IncomingMessage, res: ServerResponse): Promise<void> {
   const body = await readJsonObject(req);
-  if (!body.ok) return sendError(res, body.status, body.error);
+  if (!body.ok) return sendBodyError(res, body);
   const controller = requireController(deps, res);
   if (controller === null) return;
   const obj = body.value;
@@ -476,9 +686,16 @@ async function handlePlayer(deps: AdminDeps, req: IncomingMessage, res: ServerRe
   sendJson(res, 200, result);
 }
 
-async function handleAvatarMode(deps: AdminDeps, req: IncomingMessage, res: ServerResponse): Promise<void> {
+async function handleAvatarMode(
+  deps: AdminDeps,
+  req: IncomingMessage,
+  res: ServerResponse,
+  runtime: AdminRuntime,
+  ip: string,
+): Promise<void> {
+  if (!enforceLimit(runtime.limiters.avatarMode, ip, res)) return;
   const body = await readJsonObject(req);
-  if (!body.ok) return sendError(res, body.status, body.error);
+  if (!body.ok) return sendBodyError(res, body);
   const mode = body.value["mode"];
   if (!isVinylMode(mode)) {
     return sendError(res, 400, `неизвестный режим; доступны: ${VINYL_MODES.join(", ")}`);
@@ -517,34 +734,100 @@ function handleAvatarPreview(deps: AdminDeps, res: ServerResponse): void {
   res.end(data);
 }
 
-function handleLogStream(deps: AdminDeps, url: URL, req: IncomingMessage, res: ServerResponse): void {
+function handleLogStream(
+  deps: AdminDeps,
+  url: URL,
+  req: IncomingMessage,
+  res: ServerResponse,
+  runtime: AdminRuntime,
+  sessionToken: string,
+): void {
+  const current = runtime.activeSseBySession.get(sessionToken) ?? 0;
+  if (current >= MAX_SSE_PER_SESSION || runtime.activeSseTotal >= MAX_SSE_GLOBAL) {
+    sendError(res, 429, "слишком много потоков логов", { "Retry-After": "5" });
+    return;
+  }
+  runtime.activeSseBySession.set(sessionToken, current + 1);
+  runtime.activeSseTotal++;
   const sinceRaw = Number.parseInt(url.searchParams.get("since") ?? "0", 10);
   const sinceId = Number.isFinite(sinceRaw) && sinceRaw > 0 ? sinceRaw : 0;
+
+  let closed = false;
+  let keepalive: NodeJS.Timeout | undefined;
+  let unsubscribe: (() => void) | undefined;
+  let draining = false;
+  let pending: string[] = [];
+  let pendingBytes = 0;
+  const cleanup = (): void => {
+    if (closed) return;
+    closed = true;
+    if (keepalive !== undefined) clearInterval(keepalive);
+    if (unsubscribe !== undefined) unsubscribe();
+    pending = [];
+    pendingBytes = 0;
+    runtime.activeSseTotal = Math.max(0, runtime.activeSseTotal - 1);
+    const count = (runtime.activeSseBySession.get(sessionToken) ?? 1) - 1;
+    if (count <= 0) runtime.activeSseBySession.delete(sessionToken);
+    else runtime.activeSseBySession.set(sessionToken, count);
+  };
+  const flush = (): void => {
+    while (!closed && !draining && pending.length > 0) {
+      const chunk = pending.shift();
+      if (chunk === undefined) break;
+      pendingBytes = Math.max(0, pendingBytes - chunk.length);
+      if (!res.write(chunk)) {
+        draining = true;
+        res.once("drain", () => {
+          draining = false;
+          flush();
+        });
+        return;
+      }
+    }
+  };
+  const send = (chunk: string): void => {
+    if (closed || res.writableEnded) return;
+    pending.push(chunk);
+    pendingBytes += chunk.length;
+    if (pending.length > MAX_PENDING_SSE_CHUNKS || pendingBytes > MAX_PENDING_SSE_BYTES) {
+      cleanup();
+      res.end();
+      return;
+    }
+    if (!draining) flush();
+  };
+
   res.writeHead(200, {
     "Content-Type": "text/event-stream; charset=utf-8",
     "Cache-Control": "no-cache, no-transform",
     Connection: "keep-alive",
     "X-Accel-Buffering": "no",
   });
-  res.write(": connected\n\n");
+  send(": connected\n\n");
   const writeLine = (line: LogLine): void => {
-    res.write(`id: ${line.id}\ndata: ${JSON.stringify(line)}\n\n`);
+    send(`id: ${line.id}\ndata: ${JSON.stringify(line)}\n\n`);
   };
   for (const line of deps.capture.snapshot(sinceId)) writeLine(line);
-  const unsubscribe = deps.capture.subscribe(writeLine);
-  const keepalive = setInterval(() => {
-    res.write(": keepalive\n\n");
+  if (closed) return;
+  unsubscribe = deps.capture.subscribe(writeLine);
+  keepalive = setInterval(() => {
+    send(": keepalive\n\n");
   }, 15_000);
-  req.on("close", () => {
-    clearInterval(keepalive);
-    unsubscribe();
-  });
+  req.on("close", cleanup);
+  res.on("close", cleanup);
+  res.on("error", cleanup);
 }
 
-async function handlePlayers(deps: AdminDeps, req: IncomingMessage, res: ServerResponse): Promise<void> {
+async function handlePlayers(
+  deps: AdminDeps,
+  req: IncomingMessage,
+  res: ServerResponse,
+  runtime: AdminRuntime,
+  ip: string,
+): Promise<void> {
   void deps;
   const body = await readJsonObject(req);
-  if (!body.ok) return sendError(res, body.status, body.error);
+  if (!body.ok) return sendBodyError(res, body);
   const obj = body.value;
   const action = obj["action"];
   if (action === "toggle") {
@@ -571,16 +854,39 @@ async function handlePlayers(deps: AdminDeps, req: IncomingMessage, res: ServerR
     return sendJson(res, 200, { ok: true, candidates: playerPoolStatus() });
   }
   if (action === "test") {
+    if (!enforceLimit(runtime.limiters.playersTest, ip, res)) return;
     const id = typeof obj["id"] === "string" ? obj["id"] : "";
     if (!playerPoolStatus().some((candidate) => candidate.id === id)) {
       return sendError(res, 404, `неизвестный кандидат ${id}`);
     }
+    if (runtime.activeProbes >= MAX_CONCURRENT_PROBES) {
+      return sendError(res, 429, "слишком много одновременных проверок", { "Retry-After": "3" });
+    }
     const queryRaw = obj["query"];
-    const query = typeof queryRaw === "string" && queryRaw.trim().length > 0 ? queryRaw.trim() : DEFAULT_PROBE_SOURCE;
+    let query = DEFAULT_PROBE_SOURCE;
+    if (queryRaw !== undefined && queryRaw !== null) {
+      if (typeof queryRaw !== "string") return sendError(res, 400, "query должно быть строкой");
+      const trimmed = queryRaw.trim();
+      if (trimmed.length > 0) {
+        if (isYouTubeUrl(trimmed)) {
+          query = trimmed;
+        } else if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) || trimmed.startsWith("-")) {
+          return sendError(res, 400, "разрешены только ссылки YouTube или поисковый запрос");
+        } else if (
+          trimmed.length > MAX_SEARCH_QUERY_LENGTH ||
+          /[\u0000-\u001f\u007f]/.test(trimmed)
+        ) {
+          return sendError(res, 400, "некорректный поисковый запрос");
+        } else {
+          query = `ytsearch1:${trimmed}`;
+        }
+      }
+    }
     const taskId = randomUUID();
     const task: ProbeTask = { status: "running" };
     probeTasks.set(taskId, task);
     trimProbeTasks();
+    runtime.activeProbes++;
     void probeCandidate(id, query)
       .then((result) => {
         task.status = "done";
@@ -589,17 +895,44 @@ async function handlePlayers(deps: AdminDeps, req: IncomingMessage, res: ServerR
       .catch((error: unknown) => {
         task.status = "done";
         task.result = { ok: false, ms: 0, detail: error instanceof Error ? error.message : String(error) };
+      })
+      .finally(() => {
+        runtime.activeProbes = Math.max(0, runtime.activeProbes - 1);
       });
     return sendJson(res, 200, { ok: true, taskId });
   }
   sendError(res, 400, "неизвестное действие");
 }
 
-function createHandler(deps: AdminDeps, auth: Auth): (req: IncomingMessage, res: ServerResponse) => void {
+function createRuntime(config: Config, auth: Auth, useTls: boolean): AdminRuntime {
+  return {
+    auth,
+    useTls,
+    trustedProxies: config.adminTrustedProxies,
+    behindProxy: config.adminBehindProxy,
+    publicOrigin: config.adminPublicOrigin,
+    limiters: {
+      api: new RateLimiter(240, 60_000),
+      login: new RateLimiter(20, 60_000),
+      search: new RateLimiter(20, 60_000),
+      queueAdd: new RateLimiter(30, 60_000),
+      thumb: new RateLimiter(120, 60_000),
+      playersTest: new RateLimiter(10, 60_000),
+      avatarMode: new RateLimiter(10, 60_000),
+      restart: new RateLimiter(5, 60_000),
+    },
+    activeProbes: 0,
+    activeSseTotal: 0,
+    activeSseBySession: new Map<string, number>(),
+  };
+}
+
+function createHandler(deps: AdminDeps, runtime: AdminRuntime): (req: IncomingMessage, res: ServerResponse) => void {
   return (req, res) => {
-    void handleRequest(deps, auth, req, res).catch((error: unknown) => {
+    void handleRequest(deps, runtime, req, res).catch((error: unknown) => {
+      console.error("[admin] Необработанная ошибка запроса:", error);
       if (!res.headersSent) {
-        sendError(res, 500, error instanceof Error ? error.message : "внутренняя ошибка");
+        sendError(res, 500, "внутренняя ошибка сервера");
       } else {
         res.end();
       }
@@ -607,15 +940,49 @@ function createHandler(deps: AdminDeps, auth: Auth): (req: IncomingMessage, res:
   };
 }
 
+async function handleRestart(
+  deps: AdminDeps,
+  req: IncomingMessage,
+  res: ServerResponse,
+  runtime: AdminRuntime,
+  ip: string,
+): Promise<void> {
+  if (!deps.config.adminAllowRestart) {
+    return sendError(res, 403, "перезапуск отключён (ADMIN_ALLOW_RESTART)");
+  }
+  if (!enforceLimit(runtime.limiters.restart, ip, res)) return;
+  const body = await readJsonObject(req);
+  if (!body.ok) return sendBodyError(res, body);
+  const password = typeof body.value["password"] === "string" ? body.value["password"] : "";
+  if (password.length === 0) return sendError(res, 400, "укажите пароль для перезапуска");
+  const check = runtime.auth.verifyPassword(password, ip);
+  if (!check.ok) {
+    console.warn(`[admin] перезапуск отклонён ip=${ip} status=${check.status}`);
+    const headers: Record<string, string> =
+      check.retryAfterSec !== undefined ? { "Retry-After": String(check.retryAfterSec) } : {};
+    return sendError(res, check.status, check.error, headers);
+  }
+  console.log(`[admin] перезапуск инициирован ip=${ip}`);
+  sendJson(res, 200, { ok: true });
+  setTimeout(() => deps.onRestart(), 150);
+}
+
 async function handleRequest(
   deps: AdminDeps,
-  auth: Auth,
+  runtime: AdminRuntime,
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
-  setSecurityHeaders(res);
+  const ip = resolveClientIp(req, runtime.trustedProxies);
+  const secure = requestIsSecure(req, runtime);
+  setSecurityHeaders(res, secure);
   const method = req.method ?? "GET";
-  const url = new URL(req.url ?? "/", "http://localhost");
+  let url: URL;
+  try {
+    url = new URL(req.url ?? "/", "http://localhost");
+  } catch {
+    return sendError(res, 400, "некорректный URL");
+  }
   const path = url.pathname;
 
   if (method === "GET") {
@@ -624,26 +991,33 @@ async function handleRequest(
     if (path === "/app.css") return sendText(res, 200, "text/css; charset=utf-8", appCss);
   }
 
-  if (method === "POST" && !checkCsrf(req)) {
+  if (path === "/api" || path.startsWith("/api/")) {
+    if (!enforceLimit(runtime.limiters.api, ip, res)) return;
+  }
+
+  if (method === "POST" && !checkCsrf(req, runtime.publicOrigin)) {
     return sendError(res, 403, "CSRF-проверка не пройдена");
   }
 
-  if (method === "POST" && path === "/api/login") return await handleLogin(deps, auth, req, res);
+  if (method === "POST" && path === "/api/login") return await handleLogin(deps, runtime, req, res);
 
+  let sessionToken: string | null = null;
   if (path === "/api" || path.startsWith("/api/")) {
-    if (auth.authenticate(req) === null) return sendError(res, 401, "требуется вход");
+    sessionToken = runtime.auth.authenticate(req);
+    if (sessionToken === null) return sendError(res, 401, "требуется вход");
   } else {
     return sendError(res, 404, "не найдено");
   }
 
   if (method === "GET" && path === "/api/state") return await handleState(deps, res);
-  if (method === "GET" && path === "/api/search") return await handleSearch(deps, url, res);
+  if (method === "GET" && path === "/api/search") return await handleSearch(deps, url, res, runtime, ip);
 
   if (method === "POST" && path === "/api/logout") {
-    auth.logout(req);
-    return sendJson(res, 200, { ok: true }, { "Set-Cookie": auth.clearCookieHeader() });
+    runtime.auth.logout(req);
+    console.log(`[admin] выход ip=${ip}`);
+    return sendJson(res, 200, { ok: true }, { "Set-Cookie": runtime.auth.clearCookieHeader(secure) });
   }
-  if (method === "POST" && path === "/api/queue/add") return await handleQueueAdd(deps, req, res);
+  if (method === "POST" && path === "/api/queue/add") return await handleQueueAdd(deps, req, res, runtime, ip);
   if (
     method === "POST" &&
     (path === "/api/queue/clear" || path === "/api/queue/remove" || path === "/api/queue/move")
@@ -651,7 +1025,7 @@ async function handleRequest(
     return await handleQueueMutation(path, deps, req, res);
   }
   if (method === "POST" && path === "/api/player") return await handlePlayer(deps, req, res);
-  if (method === "POST" && path === "/api/avatar/mode") return await handleAvatarMode(deps, req, res);
+  if (method === "POST" && path === "/api/avatar/mode") return await handleAvatarMode(deps, req, res, runtime, ip);
   if (method === "GET" && path === "/api/avatar/preview") return handleAvatarPreview(deps, res);
 
   if (method === "GET" && path === "/api/logs") {
@@ -659,16 +1033,18 @@ async function handleRequest(
     const sinceId = Number.isFinite(sinceRaw) && sinceRaw > 0 ? sinceRaw : 0;
     return sendJson(res, 200, { lines: deps.capture.snapshot(sinceId), nextId: deps.capture.nextLineId });
   }
-  if (method === "GET" && path === "/api/logs/stream") return handleLogStream(deps, url, req, res);
+  if (method === "GET" && path === "/api/logs/stream") {
+    return handleLogStream(deps, url, req, res, runtime, sessionToken);
+  }
 
   if (method === "GET" && path.startsWith("/api/thumb/")) {
-    return await handleThumbnail(path.slice("/api/thumb/".length), res);
+    return await handleThumbnail(path.slice("/api/thumb/".length), res, runtime, ip);
   }
 
   if (method === "GET" && path === "/api/players") {
     return sendJson(res, 200, { candidates: playerPoolStatus() });
   }
-  if (method === "POST" && path === "/api/players") return await handlePlayers(deps, req, res);
+  if (method === "POST" && path === "/api/players") return await handlePlayers(deps, req, res, runtime, ip);
   if (method === "GET" && path.startsWith("/api/players/test/")) {
     const raw = path.slice("/api/players/test/".length);
     let taskId: string;
@@ -689,9 +1065,7 @@ async function handleRequest(
     return sendJson(res, 200, { ok: true, ...result });
   }
   if (method === "POST" && path === "/api/bot/restart") {
-    sendJson(res, 200, { ok: true });
-    setTimeout(() => deps.onRestart(), 150);
-    return;
+    return await handleRestart(deps, req, res, runtime, ip);
   }
 
   sendError(res, 404, "не найдено");
@@ -704,18 +1078,40 @@ export async function startAdminServer(deps: AdminDeps): Promise<AdminServer> {
   }
   const { adminTlsCert, adminTlsKey } = config;
   if ((adminTlsCert === undefined) !== (adminTlsKey === undefined)) {
-    console.warn("[admin] Для HTTPS нужно задать и ADMIN_TLS_CERT, и ADMIN_TLS_KEY — запускаю без TLS");
+    throw new Error("[admin] Для HTTPS нужно задать и ADMIN_TLS_CERT, и ADMIN_TLS_KEY");
   }
   const useTls = adminTlsCert !== undefined && adminTlsKey !== undefined;
+  if (!useTls && !isLoopback(config.adminBind) && !config.adminAllowInsecure) {
+    throw new Error(
+      `[admin] Отказ запуска: панель слушает ${config.adminBind} без HTTPS. ` +
+        "Настройте reverse-proxy с TLS и ADMIN_BEHIND_PROXY=1 либо задайте ADMIN_TLS_CERT/ADMIN_TLS_KEY; " +
+        "для осознанного небезопасного режима — ADMIN_ALLOW_INSECURE=1",
+    );
+  }
+  if (config.adminBehindProxy && config.adminTrustedProxies.length === 0) {
+    throw new Error("[admin] ADMIN_BEHIND_PROXY=1 требует ADMIN_TRUSTED_PROXIES (IP/CIDR прокси)");
+  }
+  if (config.adminBehindProxy && !useTls && !config.adminAllowInsecure && isLoopback(config.adminBind)) {
+    // loopback bind behind a local proxy is safe without ADMIN_ALLOW_INSECURE
+  }
   const auth = new Auth(config.adminUser, config.adminPassword, useTls);
-  const handler = createHandler(deps, auth);
+  const runtime = createRuntime(config, auth, useTls);
+  const handler = createHandler(deps, runtime);
 
   let server: Server;
   if (useTls) {
-    server = createHttpsServer({ cert: readFileSync(adminTlsCert), key: readFileSync(adminTlsKey) }, handler);
+    server = createHttpsServer(
+      { cert: readFileSync(adminTlsCert), key: readFileSync(adminTlsKey), minVersion: "TLSv1.2" },
+      handler,
+    );
   } else {
     server = createHttpServer(handler);
   }
+  server.headersTimeout = 10_000;
+  server.requestTimeout = 15_000;
+  server.keepAliveTimeout = 5_000;
+  server.maxHeadersCount = 100;
+  server.maxConnections = 256;
   await new Promise<void>((resolve, reject) => {
     const onError = (error: Error): void => reject(error);
     server.once("error", onError);
@@ -727,12 +1123,15 @@ export async function startAdminServer(deps: AdminDeps): Promise<AdminServer> {
   const address = server.address();
   const port = typeof address === "object" && address !== null ? address.port : config.adminPort;
   const scheme = useTls ? "https" : "http";
-  const url = `${scheme}://${config.adminBind}:${port}`;
+  const url = config.adminPublicOrigin ?? `${scheme}://${config.adminBind}:${port}`;
   console.log(`[admin] Панель запущена: ${url}`);
-  if (!useTls && !isLoopback(config.adminBind)) {
+  if (!useTls && !isLoopback(config.adminBind) && config.adminAllowInsecure) {
     console.warn(
-      `[admin] ВНИМАНИЕ: панель слушает ${config.adminBind} без HTTPS — используйте reverse-proxy или задайте ADMIN_TLS_CERT/ADMIN_TLS_KEY`,
+      `[admin] ВНИМАНИЕ: панель слушает ${config.adminBind} без HTTPS (ADMIN_ALLOW_INSECURE=1) — используйте только за reverse-proxy`,
     );
+  }
+  if (config.adminBehindProxy && config.adminPublicOrigin === undefined) {
+    console.warn("[admin] ADMIN_BEHIND_PROXY=1 без ADMIN_PUBLIC_ORIGIN: проверка Origin опирается на заголовок Host");
   }
   return {
     server,

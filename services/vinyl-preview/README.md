@@ -20,7 +20,8 @@
 ## Переменные окружения
 
 `HOST` (127.0.0.1), `PORT` (8000), `VINYL_MAX_UPLOAD_MB` (25),
-`VINYL_MAX_PIXELS` (80 000 000), `VINYL_MAX_CONCURRENCY` (4).
+`VINYL_MAX_PIXELS` (16 000 000), `VINYL_MAX_CONCURRENCY` (2),
+`VINYL_MAX_CONNECTIONS` (16). Поддерживаются только JPEG, PNG и WebP.
 
 ## Разработка и тесты
 
@@ -29,4 +30,4 @@ cd services/vinyl-preview
 python3 -m unittest discover -s tests -v
 ```
 
-Зависимости запинены в `requirements.txt` (`Pillow==13.0.0`, `numpy==2.6.0`).
+Зависимости запинены в `requirements.txt` (`Pillow==13.0.0`, `numpy==2.6.0`; установка с `--require-hashes`).

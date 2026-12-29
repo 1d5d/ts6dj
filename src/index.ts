@@ -80,7 +80,12 @@ async function main(): Promise<void> {
 
   // Админ-панель (включается, только если заданы ADMIN_USER и ADMIN_PASSWORD).
   if (config.adminEnabled) {
-    const capture = new LogCapture({ maxLines: 2000, file: config.logFile });
+    const capture = new LogCapture({
+      maxLines: 2000,
+      file: config.logFile,
+      maxBytes: config.logMaxBytes,
+      backups: config.logBackups,
+    });
     capture.install();
     try {
       admin = await startAdminServer({

@@ -23,10 +23,14 @@
     "@types/node": "^26.0.0",
     "tsx": "^4.20.0",
     "typescript": "^5.9.0",
-    "vitest": "^3.2.0"
+    "vitest": "^5.1.2"
   },
   "allowScripts": {
     "@discordjs/opus@0.11.0": true,
     "esbuild@0.28.2": true
+  },
+  "overrides": {
+    "tar": "^8.2.3",
+    "@discordjs/node-pre-gyp": "file:./vendor/node-pre-gyp.tgz"
   }
 }

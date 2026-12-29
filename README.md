@@ -239,17 +239,32 @@ docker compose exec ts6dj yt-dlp --js-runtimes node \
 Доступ и безопасность:
 
 - Аутентификация — форма входа, сессионная cookie (`HttpOnly`, `SameSite=Strict`,
-  `Secure` при HTTPS), сессия живёт 12 часов. Есть CSRF-защита (заголовок +
-  проверка `Origin`) и блокировка после 5 неудачных попыток входа на 5 минут.
+  `Secure` при HTTPS или за доверенным прокси), сессия живёт 12 часов. Есть
+  CSRF-защита (заголовок, `Origin`/`ADMIN_PUBLIC_ORIGIN`, `Sec-Fetch-Site`),
+  ограничение попыток входа по IP (5 неудач → блок 5 минут), глобальный
+  предохранитель от распределённого перебора и rate limit API/эндпоинтов.
+- Повторный запуск бота (`POST /api/bot/restart`) требует ввести пароль заново;
+  отключается `ADMIN_ALLOW_RESTART=0`.
 - Вне Docker адрес задаёт `ADMIN_BIND` (по умолчанию `127.0.0.1`, порт `ADMIN_PORT=8080`).
-- В Docker панель внутри контейнера всегда слушает `0.0.0.0`, а доступ снаружи
-  управляется пробросом `ADMIN_PUBLISH` в `.env`: `127.0.0.1:8080` — только с
-  хоста, `0.0.0.0:8080` — наружу.
+  Неполная пара `ADMIN_TLS_CERT`/`ADMIN_TLS_KEY`, а также bind не на loopback без
+  TLS — ошибка запуска (нужен `ADMIN_ALLOW_INSECURE=1` для осознанного исключения).
+- В Docker панель внутри контейнера слушает `0.0.0.0`, а доступ с хоста
+  управляется пробросом `ADMIN_PUBLISH` в `.env`: по умолчанию `127.0.0.1:8080`
+  (только localhost). Не публикуйте порт панели наружу напрямую.
 - HTTPS: задайте `ADMIN_TLS_CERT` и `ADMIN_TLS_KEY` (PEM-файлы; в Docker
   смонтируйте каталог сертификатов в `/app/certs:ro` и укажите пути
-  `/app/certs/...`). Альтернатива — reverse-proxy (nginx/caddy) перед HTTP-панелью.
-  Наружный bind без HTTPS пишет предупреждение в лог — не оставляйте панель
-  открытой без TLS.
+  `/app/certs/...`).
+- Рекомендуемый наружный доступ — Caddy из `docker-compose.yml` (профиль `caddy`,
+  конфиг `Caddyfile`, автоматический TLS Let's Encrypt). Задайте в `.env`:
+  `ADMIN_DOMAIN=admin.example.com`, `ADMIN_BEHIND_PROXY=1`,
+  `ADMIN_PUBLIC_ORIGIN=https://admin.example.com`,
+  `ADMIN_TRUSTED_PROXIES=172.30.0.0/24` и запустите
+  `docker compose --profile caddy up -d`. Caddy публикует только 80/443
+  (`CADDY_HTTP_PORT`/`CADDY_HTTPS_PORT`, если порты заняты) и проксирует в
+  `ts6dj:8080` по внутренней сети; `ts6dj` доступен только localhost и внутренним
+  сетям Docker. Заголовки HSTS, CSP, Permissions-Policy и COOP/CORP выставляются
+  автоматически.
+- Секреты и `.env` не коммитьте; ограничьте права на `.env` (`chmod 600`).
 
 ## Структура и разработка
 

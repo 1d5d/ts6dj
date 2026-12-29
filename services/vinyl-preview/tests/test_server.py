@@ -131,6 +131,71 @@ class VinylServerTest(unittest.TestCase):
         self.assertEqual(status, 415)
         self.assertEqual(json.loads(body)["error"]["code"], "unsupported_media_type")
 
+    def test_rejects_unsupported_format(self) -> None:
+        buffer = io.BytesIO()
+        Image.new("RGB", (16, 16), (10, 20, 30)).save(buffer, format="GIF")
+        gif = buffer.getvalue()
+        status, _, body = self.request(
+            "POST",
+            "/api/vinyl",
+            body=gif,
+            headers={"Content-Type": "image/gif", "Content-Length": str(len(gif))},
+        )
+        self.assertEqual(status, 422)
+        self.assertEqual(json.loads(body)["error"]["code"], "unsupported_format")
+
+    def test_rejects_too_many_pixels_and_oversize(self) -> None:
+        small = VinylHTTPServer(
+            ServerConfig(
+                host="127.0.0.1",
+                port=0,
+                max_upload_bytes=64,
+                max_pixels=100,
+                max_connections=4,
+            )
+        )
+        thread = threading.Thread(target=small.serve_forever, daemon=True)
+        thread.start()
+        port = small.server_address[1]
+        try:
+            png = make_png(32, 32)
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            try:
+                connection.request(
+                    "POST",
+                    "/api/vinyl",
+                    body=png,
+                    headers={"Content-Type": "image/png", "Content-Length": str(len(png))},
+                )
+                response = connection.getresponse()
+                body = response.read()
+                # Тело больше max_upload_bytes — отклоняется до декодирования.
+                self.assertEqual(response.status, 413)
+                self.assertEqual(json.loads(body)["error"]["code"], "too_large")
+            finally:
+                connection.close()
+            small.config = ServerConfig(
+                host="127.0.0.1", port=0, max_upload_bytes=1024 * 1024, max_pixels=100
+            )
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            try:
+                connection.request(
+                    "POST",
+                    "/api/vinyl",
+                    body=png,
+                    headers={"Content-Type": "image/png", "Content-Length": str(len(png))},
+                )
+                response = connection.getresponse()
+                body = response.read()
+                self.assertEqual(response.status, 413)
+                self.assertEqual(json.loads(body)["error"]["code"], "too_many_pixels")
+            finally:
+                connection.close()
+        finally:
+            small.shutdown()
+            small.server_close()
+            thread.join(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()

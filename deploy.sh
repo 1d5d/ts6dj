@@ -37,6 +37,8 @@ RSYNC_EXCLUDES=(
   --exclude .env
   --exclude .remote-host
   --exclude plans
+  --exclude certs
+  --exclude '.env.bak.*'
 )
 
 remote() { ssh -o BatchMode=yes "$HOST" "$@"; }
@@ -70,16 +72,18 @@ case "${1:-deploy}" in
     echo "==> Локальная проверка (typecheck + тесты)"
     npm run --silent typecheck
     npm test --silent
+    echo "==> Проверка production-зависимостей"
+    npm audit --omit=dev --audit-level=high
     echo "==> Синхронизация кода → $HOST:$REMOTE_DIR"
     sync_code
     if [ "${SYNC_ENV}" = 1 ]; then
       sync_env
     fi
     echo "==> Сборка образа и запуск"
-    remote "cd $REMOTE_DIR && docker compose up -d --build 2>&1 | tail -5"
+    remote "cd $REMOTE_DIR && bash -o pipefail -c 'docker compose up -d --build 2>&1 | tail -20'"
     echo "==> Статус через 8 секунд"
     sleep 8
-    remote "docker ps --filter name=$CONTAINER --format '{{.Status}}' && docker logs $CONTAINER --since 1m 2>&1 | tail -8"
+    remote "status=\$(docker ps --filter name=$CONTAINER --format '{{.Status}}'); echo \"\$status\"; docker logs $CONTAINER --since 1m 2>&1 | tail -8; echo \"\$status\" | grep -q '^Up'"
     ;;
   env)
     sync_env
@@ -109,6 +113,7 @@ case "${1:-deploy}" in
       console.log('resolveStream OK:', s.title, '| live:', s.isLive);
       const found = await searchTracks('test music', 1);
       console.log('searchTracks OK:', found[0]?.title);
+      process.exit(0);
     \""
     ;;
   cmd)

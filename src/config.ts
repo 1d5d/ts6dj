@@ -42,6 +42,29 @@ function vinylMode(name: string, fallback: VinylMode): VinylMode {
   return raw;
 }
 
+function list(name: string): string[] {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === "") return [];
+  return raw
+    .split(/[,\s]+/)
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+}
+
+function httpOrigin(name: string): string | undefined {
+  const raw = process.env[name]?.trim();
+  if (raw === undefined || raw === "") return undefined;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error("unsupported protocol");
+    }
+    return parsed.origin;
+  } catch {
+    throw new Error(`${name}: ожидался URL вида https://admin.example.com, получено «${raw}»`);
+  }
+}
+
 export interface Config {
   /** Адрес сервера, можно с портом: ts.example.com или ts.example.com:9987 */
   readonly host: string;
@@ -97,8 +120,22 @@ export interface Config {
   readonly adminTlsCert: string | undefined;
   /** Путь к TLS-ключу (PEM) */
   readonly adminTlsKey: string | undefined;
+  /** IP/CIDR доверенных reverse-proxy для X-Forwarded-For/Proto */
+  readonly adminTrustedProxies: readonly string[];
+  /** Панель работает за reverse-proxy (TLS терминирует прокси) */
+  readonly adminBehindProxy: boolean;
+  /** Публичный origin панели (https://admin.example.com) для Origin/HSTS */
+  readonly adminPublicOrigin: string | undefined;
+  /** Явно разрешить небезопасный bind (нужно для Docker publish на loopback) */
+  readonly adminAllowInsecure: boolean;
+  /** Разрешить эндпоинт перезапуска (всё равно требует пароль) */
+  readonly adminAllowRestart: boolean;
   /** Файл, в который дублируются логи (если задан) */
   readonly logFile: string | undefined;
+  /** Максимальный размер файла лога до ротации, байт */
+  readonly logMaxBytes: number;
+  /** Сколько ротированных копий лога хранить */
+  readonly logBackups: number;
   /** Адрес сервиса vinyl-preview для аватарки-пластинки (если задан) */
   readonly vinylPreviewUrl: string | undefined;
   /** Свой файл дефолтной аватарки; undefined — встроенный assets/avatar-default.png */
@@ -142,7 +179,14 @@ export function loadConfig(): Config {
     adminPort: int("ADMIN_PORT", 8080, 1, 65535),
     adminTlsCert: process.env.ADMIN_TLS_CERT || undefined,
     adminTlsKey: process.env.ADMIN_TLS_KEY || undefined,
+    adminTrustedProxies: list("ADMIN_TRUSTED_PROXIES"),
+    adminBehindProxy: bool("ADMIN_BEHIND_PROXY", false),
+    adminPublicOrigin: httpOrigin("ADMIN_PUBLIC_ORIGIN"),
+    adminAllowInsecure: bool("ADMIN_ALLOW_INSECURE", false),
+    adminAllowRestart: bool("ADMIN_ALLOW_RESTART", true),
     logFile: process.env.LOG_FILE || undefined,
+    logMaxBytes: int("LOG_MAX_MB", 10, 1, 1024) * 1024 * 1024,
+    logBackups: int("LOG_BACKUPS", 5, 0, 50),
     vinylPreviewUrl: process.env.VINYL_PREVIEW_URL || undefined,
     avatarDefaultFile: process.env.AVATAR_DEFAULT_FILE || undefined,
     avatarNowPlaying: bool("AVATAR_NOW_PLAYING", true),

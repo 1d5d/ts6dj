@@ -367,7 +367,22 @@ interface WorkerSlot {
 // предзагрузок из контроллера + свободный слот для интерактивного запроса.
 const WORKER_SCRIPT = resolve(dirname(fileURLToPath(import.meta.url)), "../../ytdlp_worker.py");
 const WORKER_POOL_SIZE = Math.max(1, Number.parseInt(process.env.YTDLP_WORKERS ?? "3", 10) || 3);
+const WORKER_QUEUE_MAX = Math.max(
+  1,
+  Math.min(256, Number.parseInt(process.env.YTDLP_MAX_QUEUE ?? "32", 10) || 32),
+);
 const WORKER_STDERR_TAIL = 4096;
+const YTDLP_SOURCE_QUERY_MAX = 200;
+const YTDLP_SOURCE_MAX_LENGTH = 2048;
+const YOUTUBE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+const DOWNLOAD_MAX_CONCURRENT = Math.max(
+  1,
+  Math.min(16, Number.parseInt(process.env.YTDLP_MAX_DOWNLOADS ?? "4", 10) || 4),
+);
+const DOWNLOAD_MAX_WAITERS = 16;
+let activeDownloads = 0;
+const downloadWaiters: Array<(release: () => void) => void> = [];
 
 const workerSlots: WorkerSlot[] = [];
 const workerQueue: PendingJob[] = [];
@@ -615,6 +630,10 @@ function runYtdlp(
 ): Promise<SpawnResult> {
   const fullArgs = [...(mode === "json" ? jsonArgs(candidate) : commonArgs(candidate)), ...args];
   return new Promise((resolve, reject) => {
+    if (workerQueue.length >= WORKER_QUEUE_MAX) {
+      reject(new YtdlpError("network", "сервер занят: очередь запросов yt-dlp переполнена"));
+      return;
+    }
     const job: PendingJob = { args: fullArgs, timeoutMs, resolve, reject, timer: null };
     workerQueue.push(job);
     dispatchQueue();
@@ -680,9 +699,14 @@ export function parseExtraction(json: Record<string, unknown>): ExtractionResult
 
     const id = typeof entry["id"] === "string" && entry["id"].length > 0 ? entry["id"] : undefined;
     if (id === undefined) continue;
-    const title = typeof entry["title"] === "string" && entry["title"].length > 0 ? entry["title"] : id;
+    const rawTitle = typeof entry["title"] === "string" && entry["title"].length > 0 ? entry["title"] : id;
+    const title = rawTitle.trim().slice(0, 300) || id;
     const durationSec =
-      typeof entry["duration"] === "number" && Number.isFinite(entry["duration"]) ? entry["duration"] : null;
+      typeof entry["duration"] === "number" &&
+      Number.isFinite(entry["duration"]) &&
+      entry["duration"] >= 0
+        ? entry["duration"]
+        : null;
     const availableAtMs =
       typeof entry["available_at"] === "number" && Number.isFinite(entry["available_at"])
         ? entry["available_at"] * 1000
@@ -695,9 +719,10 @@ export function parseExtraction(json: Record<string, unknown>): ExtractionResult
           : null;
     const formatId = typeof entry["format_id"] === "string" ? entry["format_id"] : null;
     const ext = typeof entry["ext"] === "string" && entry["ext"].length > 0 ? entry["ext"] : "bin";
+    const rawWebpage = typeof entry["webpage_url"] === "string" ? entry["webpage_url"] : undefined;
     const webpageUrl =
-      typeof entry["webpage_url"] === "string" && entry["webpage_url"].length > 0
-        ? entry["webpage_url"]
+      rawWebpage !== undefined && isYouTubeUrl(rawWebpage)
+        ? rawWebpage
         : `https://www.youtube.com/watch?v=${id}`;
 
     const httpHeaders: Record<string, string> = {};
@@ -729,19 +754,32 @@ export function parseExtraction(json: Record<string, unknown>): ExtractionResult
 }
 
 function toTrackInfo(entry: Record<string, unknown>): TrackInfo | null {
-  const id = typeof entry["id"] === "string" ? entry["id"] : undefined;
-  const title = typeof entry["title"] === "string" ? entry["title"] : undefined;
-  if (id === undefined || title === undefined) return null;
+  const rawId = typeof entry["id"] === "string" ? entry["id"].trim() : undefined;
+  const rawTitle = typeof entry["title"] === "string" ? entry["title"].trim() : undefined;
+  if (rawId === undefined || rawTitle === undefined || rawTitle.length === 0) return null;
+  if (!YOUTUBE_ID_RE.test(rawId)) return null;
+  const id = rawId;
+  const title = rawTitle.slice(0, 300);
+  const canonical = `https://www.youtube.com/watch?v=${id}`;
   const rawUrl = typeof entry["url"] === "string" ? entry["url"] : undefined;
+  const entryWebpage = typeof entry["webpage_url"] === "string" ? entry["webpage_url"] : undefined;
   const webpageUrl =
-    typeof entry["webpage_url"] === "string" ? (entry["webpage_url"] as string) : `https://www.youtube.com/watch?v=${id}`;
-  return {
-    id,
-    title,
-    durationSec: typeof entry["duration"] === "number" ? (entry["duration"] as number) : null,
-    webpageUrl: rawUrl !== undefined && rawUrl.startsWith("http") && rawUrl.includes("watch?v=") ? rawUrl : webpageUrl,
-    uploader: typeof entry["uploader"] === "string" ? (entry["uploader"] as string) : undefined,
-  };
+    rawUrl !== undefined && isYouTubeUrl(rawUrl) && rawUrl.includes("watch?v=")
+      ? rawUrl
+      : entryWebpage !== undefined && isYouTubeUrl(entryWebpage)
+        ? entryWebpage
+        : canonical;
+  const durationRaw = entry["duration"];
+  const durationSec =
+    typeof durationRaw === "number" && Number.isFinite(durationRaw) && durationRaw >= 0
+      ? durationRaw
+      : null;
+  const uploaderRaw = entry["uploader"];
+  const uploader =
+    typeof uploaderRaw === "string" && uploaderRaw.trim().length > 0
+      ? uploaderRaw.trim().slice(0, 100)
+      : undefined;
+  return { id, title, durationSec, webpageUrl, uploader };
 }
 
 /** Разбор ответа yt-dlp на поиск/плейлист (для тестов выделено отдельно). */
@@ -757,9 +795,43 @@ export function parseEntryList(json: Record<string, unknown>): TrackInfo[] {
   return tracks;
 }
 
+/** Проверяет и нормализует источник для yt-dlp: только YouTube URL или ytsearchN:запрос. */
+export function normalizeYtdlpSource(source: string): string {
+  const trimmed = source.trim();
+  if (trimmed.length === 0 || trimmed.length > YTDLP_SOURCE_MAX_LENGTH) {
+    throw new YtdlpError("unknown", "некорректный источник: пустая или слишком длинная строка");
+  }
+  const searchMatch = /^ytsearch(\d{1,2}):([\s\S]+)$/.exec(trimmed);
+  if (searchMatch !== null) {
+    const limit = Math.min(10, Math.max(1, Number.parseInt(searchMatch[1] ?? "5", 10) || 5));
+    const query = (searchMatch[2] ?? "").trim();
+    if (
+      query.length === 0 ||
+      query.length > YTDLP_SOURCE_QUERY_MAX ||
+      /[\u0000-\u001f\u007f]/.test(query)
+    ) {
+      throw new YtdlpError("unknown", "некорректный поисковый запрос");
+    }
+    return `ytsearch${limit}:${query}`;
+  }
+  if (!isYouTubeUrl(trimmed)) {
+    throw new YtdlpError("unknown", "разрешены только ссылки YouTube и поисковые запросы");
+  }
+  return trimmed;
+}
+
 /** Поиск треков на YouTube: `ytsearchN:query`. */
 export async function searchTracks(query: string, limit: number, timeoutMs = 30_000): Promise<TrackInfo[]> {
-  const { code, stdout, stderr } = await runYtdlp([`ytsearch${limit}:${query}`], timeoutMs);
+  const trimmed = query.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > YTDLP_SOURCE_QUERY_MAX ||
+    /[\u0000-\u001f\u007f]/.test(trimmed)
+  ) {
+    throw new YtdlpError("unknown", "некорректный поисковый запрос");
+  }
+  const safeLimit = Math.min(10, Math.max(1, Math.floor(limit)));
+  const { code, stdout, stderr } = await runYtdlp([`ytsearch${safeLimit}:${trimmed}`], timeoutMs);
   if (code !== 0) throw new YtdlpError(classifyYtdlpError(stderr), stderr.trim());
   return parseEntryList(parseJson(stdout));
 }
@@ -770,21 +842,29 @@ export async function searchTracks(query: string, limit: number, timeoutMs = 30_
  * дальше идут связанные. Извлечение быстрое (~1–2 с): только метаданные.
  */
 export async function fetchRecommendations(anchorId: string, limit: number, timeoutMs = 30_000): Promise<TrackInfo[]> {
+  if (!YOUTUBE_ID_RE.test(anchorId)) {
+    throw new YtdlpError("unknown", "некорректный id трека для рекомендаций");
+  }
+  const safeLimit = Math.min(20, Math.max(1, Math.floor(limit)));
   const { code, stdout, stderr } = await runYtdlp(
-    ["--playlist-items", `1:${limit + 1}`, `https://www.youtube.com/watch?v=${anchorId}&list=RD${anchorId}`],
+    ["--playlist-items", `1:${safeLimit + 1}`, `https://www.youtube.com/watch?v=${anchorId}&list=RD${anchorId}`],
     timeoutMs,
   );
   if (code !== 0) throw new YtdlpError(classifyYtdlpError(stderr), stderr.trim());
   // Якорь обычно первый в миксе — отбрасываем, чтобы не играть его снова подряд.
   const tracks = parseEntryList(parseJson(stdout)).filter((t) => t.id !== anchorId);
-  return tracks.slice(0, limit);
+  return tracks.slice(0, safeLimit);
 }
 
 /** Разбор плейлиста YouTube. Возвращает треки-заготовки (резолв при воспроизведении). */
 export async function resolvePlaylist(url: string, limit: number, timeoutMs = 60_000): Promise<TrackInfo[]> {
-  const { code, stdout, stderr } = await runYtdlp([url], timeoutMs);
+  const normalized = normalizeYtdlpSource(url);
+  if (!isYouTubeUrl(normalized)) {
+    throw new YtdlpError("unknown", "разрешены только ссылки YouTube");
+  }
+  const { code, stdout, stderr } = await runYtdlp([normalized], timeoutMs);
   if (code !== 0) throw new YtdlpError(classifyYtdlpError(stderr), stderr.trim());
-  return parseEntryList(parseJson(stdout)).slice(0, limit);
+  return parseEntryList(parseJson(stdout)).slice(0, Math.max(0, Math.floor(limit)));
 }
 
 /** Разбор JSON одиночного видео в ResolvedStream (для тестов). */
@@ -822,10 +902,11 @@ async function extractOnce(
 }
 
 async function extractFromSource(
-  source: string,
+  rawSource: string,
   candidate: PlayerCandidate,
   timeoutMs: number,
 ): Promise<ExtractedStream> {
+  const source = normalizeYtdlpSource(rawSource);
   const searchMatch = /^ytsearch(\d+):([\s\S]+)$/.exec(source);
   if (searchMatch === null) {
     const result = await extractOnce(source, candidate, timeoutMs);
@@ -1056,7 +1137,11 @@ const TERMINAL_ERROR_KINDS: ReadonlySet<YtdlpErrorKind> = new Set(["unavailable"
  * резолвим при воспроизведении и при предзагрузке следующего трека.
  */
 export async function resolveStream(webpageUrl: string, timeoutMs = 30_000): Promise<ResolvedStream> {
-  const result = await extractOnce(webpageUrl, DEFAULT_CANDIDATE, timeoutMs);
+  const source = normalizeYtdlpSource(webpageUrl);
+  if (!isYouTubeUrl(source)) {
+    throw new YtdlpError("unknown", "разрешены только ссылки YouTube");
+  }
+  const result = await extractOnce(source, DEFAULT_CANDIDATE, timeoutMs);
   if (result.kind === "live") throw new YtdlpError("live", "прямые трансляции не поддерживаются");
   if (result.kind === "empty") throw new YtdlpError("unavailable", "yt-dlp не вернул ссылку на поток");
   const stream = result.stream;
@@ -1250,7 +1335,44 @@ export async function downloadTrackWithMeta(
   return downloadFromPool(source, cacheDir, timeoutMs);
 }
 
+function makeDownloadRelease(): () => void {
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    activeDownloads = Math.max(0, activeDownloads - 1);
+    const next = downloadWaiters.shift();
+    if (next !== undefined) {
+      activeDownloads++;
+      next(makeDownloadRelease());
+    }
+  };
+}
+
+async function acquireDownloadSlot(): Promise<() => void> {
+  if (activeDownloads < DOWNLOAD_MAX_CONCURRENT && downloadWaiters.length === 0) {
+    activeDownloads++;
+    return makeDownloadRelease();
+  }
+  if (downloadWaiters.length >= DOWNLOAD_MAX_WAITERS) {
+    throw new YtdlpError("network", "сервер занят: слишком много одновременных загрузок");
+  }
+  return new Promise<() => void>((resolve) => {
+    downloadWaiters.push(resolve);
+  });
+}
+
 async function downloadFromPool(source: string, cacheDir: string, timeoutMs: number): Promise<TrackWithMeta> {
+  const normalized = normalizeYtdlpSource(source);
+  const release = await acquireDownloadSlot();
+  try {
+    return await downloadFromPoolInner(normalized, cacheDir, timeoutMs);
+  } finally {
+    release();
+  }
+}
+
+async function downloadFromPoolInner(source: string, cacheDir: string, timeoutMs: number): Promise<TrackWithMeta> {
   await mkdir(cacheDir, { recursive: true });
   const started = Date.now();
   const deadline = started + timeoutMs;

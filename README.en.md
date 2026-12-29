@@ -243,18 +243,30 @@ Sections:
 Access and security:
 
 - Authentication — login form, session cookie (`HttpOnly`, `SameSite=Strict`,
-  `Secure` over HTTPS), 12-hour session. CSRF protection (custom header + `Origin`
-  check) and a 5-minute lockout after 5 failed login attempts per IP.
+  `Secure` over HTTPS or behind a trusted proxy), 12-hour session. CSRF protection
+  (custom header, `Origin`/`ADMIN_PUBLIC_ORIGIN`, `Sec-Fetch-Site`), per-IP login
+  throttling (5 failures → 5-minute lockout), a global distributed-guess breaker,
+  and API/endpoint rate limits.
+- Bot restart (`POST /api/bot/restart`) requires re-entering the password; disable
+  it with `ADMIN_ALLOW_RESTART=0`.
 - Outside Docker the listen address is `ADMIN_BIND` (default `127.0.0.1`, port
-  `ADMIN_PORT=8080`).
-- In Docker the panel always listens on `0.0.0.0` inside the container; external
-  exposure is controlled by the `ADMIN_PUBLISH` port mapping in `.env`:
-  `127.0.0.1:8080` — host only, `0.0.0.0:8080` — exposed.
+  `ADMIN_PORT=8080`). A partial `ADMIN_TLS_CERT`/`ADMIN_TLS_KEY` pair or a
+  non-loopback bind without TLS fails startup (use `ADMIN_ALLOW_INSECURE=1` only
+  deliberately).
+- In Docker the panel listens on `0.0.0.0` inside the container; host exposure is
+  controlled by `ADMIN_PUBLISH` (default `127.0.0.1:8080`, host only). Do not
+  publish the panel port directly to the internet.
 - HTTPS: set `ADMIN_TLS_CERT` and `ADMIN_TLS_KEY` (PEM files; in Docker mount the
   certificate directory to `/app/certs:ro` and use paths like `/app/certs/...`).
-  Alternatively put a reverse proxy (nginx/caddy) in front of the HTTP panel.
-  Binding externally without HTTPS logs a warning — never leave the panel open
-  without TLS.
+- The recommended public setup is the bundled Caddy service (`caddy` profile,
+  `Caddyfile`, automatic Let's Encrypt TLS). Set `ADMIN_DOMAIN=admin.example.com`,
+  `ADMIN_BEHIND_PROXY=1`, `ADMIN_PUBLIC_ORIGIN=https://admin.example.com`,
+  `ADMIN_TRUSTED_PROXIES=172.30.0.0/24` and run
+  `docker compose --profile caddy up -d`. Caddy publishes only 80/443 (override
+  with `CADDY_HTTP_PORT`/`CADDY_HTTPS_PORT` if busy) and proxies to `ts6dj:8080`
+  over the internal network; `ts6dj` stays bound to localhost and Docker networks.
+  HSTS, CSP, Permissions-Policy and COOP/CORP headers are sent automatically.
+- Never commit secrets or `.env`; restrict `.env` permissions (`chmod 600`).
 
 ## Structure and development
 

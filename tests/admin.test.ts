@@ -143,7 +143,14 @@ function baseConfig(overrides: Partial<Config> = {}): Config {
     adminPort: 0,
     adminTlsCert: undefined,
     adminTlsKey: undefined,
+    adminTrustedProxies: [],
+    adminBehindProxy: false,
+    adminPublicOrigin: undefined,
+    adminAllowInsecure: false,
+    adminAllowRestart: true,
     logFile: undefined,
+    logMaxBytes: 10 * 1024 * 1024,
+    logBackups: 5,
     vinylPreviewUrl: undefined,
     avatarDefaultFile: undefined,
     avatarNowPlaying: true,
@@ -537,7 +544,12 @@ describe("админ-панель: API", () => {
   it("очистка кэша и перезапуск", async () => {
     const clear = await post(ctx.port, "/api/cache/clear", {}, cookie);
     expect(clear.json).toEqual({ ok: true, removed: 2, freedBytes: 1024 });
-    const restart = await post(ctx.port, "/api/bot/restart", {}, cookie);
+    const noPassword = await post(ctx.port, "/api/bot/restart", {}, cookie);
+    expect(noPassword.status).toBe(400);
+    const wrongPassword = await post(ctx.port, "/api/bot/restart", { password: "wrong" }, cookie);
+    expect(wrongPassword.status).toBe(401);
+    expect(ctx.restarts).toBe(0);
+    const restart = await post(ctx.port, "/api/bot/restart", { password: "secret" }, cookie);
     expect(restart.status).toBe(200);
     await new Promise((resolve) => setTimeout(resolve, 250));
     expect(ctx.restarts).toBe(1);
@@ -686,6 +698,127 @@ describe("админ-панель: API", () => {
   });
 });
 
+describe("админ-панель: безопасность", () => {
+  it("за доверенным прокси выставляет Secure-cookie и HSTS", async () => {
+    const proxied = await startTestServer({
+      adminBehindProxy: true,
+      adminTrustedProxies: ["127.0.0.1/32"],
+      adminPublicOrigin: "https://admin.example.com",
+    });
+    try {
+      const res = await post(proxied.port, "/api/login", { user: "admin", password: "secret" }, undefined, {
+        "X-Forwarded-Proto": "https",
+        "X-Forwarded-For": "203.0.113.7",
+        Origin: "https://admin.example.com",
+      });
+      expect(res.status).toBe(200);
+      expect(res.headers.get("set-cookie")).toContain("Secure");
+      expect(res.headers.get("strict-transport-security")).toContain("max-age=31536000");
+      const direct = await post(proxied.port, "/api/login", { user: "admin", password: "secret" });
+      expect(direct.status).toBe(200);
+      expect(direct.headers.get("set-cookie")).not.toContain("Secure");
+    } finally {
+      await proxied.admin.close();
+    }
+  });
+
+  it("ADMIN_ALLOW_RESTART=0 отключает перезапуск", async () => {
+    const ctx = await startTestServer({ adminAllowRestart: false });
+    try {
+      const cookie = await login(ctx.port);
+      const res = await post(ctx.port, "/api/bot/restart", { password: "secret" }, cookie);
+      expect(res.status).toBe(403);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(ctx.restarts).toBe(0);
+    } finally {
+      await ctx.admin.close();
+    }
+  });
+
+  it("отклоняет не-YouTube webpageUrl и некорректный id в track", async () => {
+    const ctx = await startTestServer();
+    try {
+      const cookie = await login(ctx.port);
+      const ssrf = await post(
+        ctx.port,
+        "/api/queue/add",
+        { track: { id: "abc", title: "x", webpageUrl: "http://127.0.0.1:8080/secret" } },
+        cookie,
+      );
+      expect(ssrf.status).toBe(400);
+      const badId = await post(
+        ctx.port,
+        "/api/queue/add",
+        { track: { id: "../x", title: "x", webpageUrl: "https://youtu.be/abc" } },
+        cookie,
+      );
+      expect(badId.status).toBe(400);
+      const flood = await post(ctx.port, "/api/queue/add", { source: "-x" }, cookie);
+      expect(flood.status).toBe(400);
+    } finally {
+      await ctx.admin.close();
+    }
+  });
+
+  it("превью с недопустимым Content-Type не кэшируется и не отдаётся", async () => {
+    const ctx = await startTestServer();
+    try {
+      const cookie = await login(ctx.port);
+      const realFetch = globalThis.fetch;
+      vi.stubGlobal("fetch", (...args: Parameters<typeof fetch>) => {
+        const input = args[0];
+        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.startsWith("https://i.ytimg.com/")) {
+          return Promise.resolve(
+            new Response("<html>no</html>", { status: 200, headers: { "Content-Type": "text/html" } }),
+          );
+        }
+        return realFetch(...args);
+      });
+      try {
+        const res = await fetch(`http://127.0.0.1:${ctx.port}/api/thumb/BadContentType`, {
+          headers: { Cookie: cookie },
+        });
+        expect(res.status).toBe(404);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    } finally {
+      await ctx.admin.close();
+    }
+  });
+
+  it("fail-closed: неполный TLS и небезопасный bind", async () => {
+    const makeDeps = (config: Config) => ({
+      config,
+      capture: new LogCapture({ maxLines: 10 }),
+      getController: () => null,
+      isTsConnected: () => false,
+      onRestart: () => undefined,
+      getAvatarMode: () => "stretch" as VinylMode,
+      setAvatarMode: async (mode: VinylMode): Promise<AvatarModeChangeResult> => ({
+        mode,
+        regenerated: false,
+        source: null,
+        warning: null,
+      }),
+      getAvatarPreview: () => null,
+      getAvatarStatus: () => ({ vinylStatus: "disabled", lastError: null }) as AvatarRuntimeStatus,
+    });
+    await expect(
+      startAdminServer(makeDeps(baseConfig({ adminTlsCert: "/tmp/cert.pem", adminTlsKey: undefined }))),
+    ).rejects.toThrow(/ADMIN_TLS_CERT/);
+    await expect(
+      startAdminServer(makeDeps(baseConfig({ adminBind: "0.0.0.0" }))),
+    ).rejects.toThrow(/ADMIN_ALLOW_INSECURE/);
+    await expect(
+      startAdminServer(
+        makeDeps(baseConfig({ adminBehindProxy: true, adminTrustedProxies: [] })),
+      ),
+    ).rejects.toThrow(/ADMIN_TRUSTED_PROXIES/);
+  });
+});
+
 describe("LogCapture", () => {
   it("кольцевой буфер, подписчики и файл", () => {
     const dir = mkdtempSync(join(tmpdir(), "ts6dj-log-"));
@@ -704,6 +837,30 @@ describe("LogCapture", () => {
       const content = readFileSync(file, "utf8");
       expect(content).toContain("[info] строка 0");
       expect(content).toContain("[warn] после отписки");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("подавляет флуд одинаковых подряд строк и добавляет сводку", () => {
+    const capture = new LogCapture({ maxLines: 100 });
+    for (let i = 0; i < 20; i++) capture.record("warn", ["одно и то же"]);
+    expect(capture.size).toBe(5);
+    capture.record("info", ["другая строка"]);
+    expect(capture.size).toBe(7);
+    expect(capture.snapshot().at(-2)?.text).toBe("… повторено ещё 15 раз(а)");
+  });
+
+  it("ротирует файл по размеру и хранит заданное число копий", () => {
+    const dir = mkdtempSync(join(tmpdir(), "ts6dj-log-"));
+    const file = join(dir, "bot.log");
+    try {
+      const capture = new LogCapture({ maxLines: 100, file, maxBytes: 1024, backups: 2 });
+      for (let i = 0; i < 200; i++) capture.record("info", [`строка ${i} ${"x".repeat(40)}`]);
+      const current = readFileSync(file, "utf8");
+      expect(current.length).toBeLessThanOrEqual(1024);
+      expect(readFileSync(`${file}.1`, "utf8")).not.toBe(current);
+      expect(() => readFileSync(`${file}.3`, "utf8")).toThrow();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

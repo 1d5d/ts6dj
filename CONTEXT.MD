@@ -143,23 +143,55 @@ n-challenge с ~3–4 с до ~0.5 с на слабом CPU. Кэш лежит �
 
 - Панель включается только при заданных `ADMIN_USER` и `ADMIN_PASSWORD`; стартует
   до подключения к TeamSpeak, поэтому доступна и при недоступном TS.
-- Стек без новых зависимостей: `node:http` (или `node:https` при
-  `ADMIN_TLS_CERT`+`ADMIN_TLS_KEY`), статика инлайном в `src/admin/ui.ts` (в Docker
-  копируется только `dist/`). API: состояние, очередь (add/search/remove/move/clear),
-  плеер (pause/resume/skip/stop/volume/radio), логи (буфер + SSE), пул конфигураций
-  (toggle/order/reset/test), аватарка (режим, превью, статус sidecar), очистка кэша,
-  перезапуск.
+- Стек без новых зависимостей: `node:http` (или `node:https` с `minVersion:
+  TLSv1.2` при `ADMIN_TLS_CERT`+`ADMIN_TLS_KEY`), статика инлайном в
+  `src/admin/ui.ts` (в Docker копируется только `dist/`). API: состояние, очередь
+  (add/search/remove/move/clear), плеер (pause/resume/skip/stop/volume/radio), логи
+  (буфер + SSE), пул конфигураций (toggle/order/reset/test), аватарка (режим,
+  превью, статус sidecar), очистка кэша, перезапуск.
 - Авторизация: форма входа → сессия в памяти (cookie `HttpOnly; SameSite=Strict`,
-  `Secure` при HTTPS, TTL 12 ч), сравнение пароля timing-safe, 5 неудачных попыток
-  с IP → блок 5 минут. CSRF: заголовок `X-Requested-With: ts6dj-admin` + сверка
-  `Origin` с `Host` для всех POST. Заголовки CSP/nosniff/X-Frame-Options.
-- Docker и bind: внутри контейнера `ADMIN_BIND=0.0.0.0` (задан в compose), а
-  наружный доступ управляется пробросом `ports: ${ADMIN_PUBLISH:-127.0.0.1:8080}:…`.
-  Вне Docker действует `ADMIN_BIND` (по умолчанию `127.0.0.1:8080`). Bind не на
-  loopback без TLS пишет предупреждение в лог.
+  `Secure` при прямом TLS или доверенном `X-Forwarded-Proto: https`, TTL 12 ч,
+  не более 200 сессий), сравнение пароля timing-safe, bounded TTL-хранилище
+  неудач: 5 попыток с IP → блок 5 минут + глобальный предохранитель (100 неудач
+  в минуту). `Auth.verifyPassword()` дополнительно проверяет пароль для restart.
+- Сеть/CSRF: `src/admin/net.ts` нормализует IPv4-mapped IPv6 и проверяет IP/CIDR;
+  `X-Forwarded-For/Proto` принимаются только от `ADMIN_TRUSTED_PROXIES` при
+  `ADMIN_BEHIND_PROXY=1`. CSRF: заголовок `X-Requested-With`, `Sec-Fetch-Site` и
+  сверка `Origin` с `ADMIN_PUBLIC_ORIGIN`/`Host`; при proxy режиме публичный
+  origin задаётся явно. Заголовки CSP без inline-стилей/nosniff/X-Frame-Options/
+  Referrer-Policy/Permissions-Policy/COOP/CORP/HSTS.
+- Fail-closed: неполная пара TLS-сертификата — ошибка запуска; bind не на
+  loopback без TLS требует `ADMIN_ALLOW_INSECURE=1`; `ADMIN_BEHIND_PROXY=1`
+  требует непустой `ADMIN_TRUSTED_PROXIES`. `ADMIN_ALLOW_RESTART=0` отключает
+  перезапуск; при включённом — обязателен пароль и rate limit.
+- Лимиты: rate limiter (token bucket) на API и чувствительные эндпоинты, лимит
+  одновременных probe (2) и SSE (2/сессию, 20 всего) с backpressure, лимит тела
+  запроса и `Content-Type: application/json`, таймауты HTTP-сервера (headers 10 с,
+  request 15 с, keep-alive 5 с), лимит соединений 256. `ytdlp.ts` ограничивает
+  очередь воркеров (`YTDLP_MAX_QUEUE`) и параллельные загрузки (`YTDLP_MAX_DOWNLOADS`).
+- Docker и bind: внутри контейнера `ADMIN_BIND=0.0.0.0`, наружный доступ — только
+  через localhost-проброс `ADMIN_PUBLISH` или Caddy (профиль `caddy`: TLS,
+  `Caddyfile`, публикация только 80/443, внутренняя сеть `proxy` с подсетью
+  172.30.0.0/24). Вне Docker действует `ADMIN_BIND` (по умолчанию `127.0.0.1`).
+  При proxy-режиме задаются `ADMIN_BEHIND_PROXY=1`, `ADMIN_TRUSTED_PROXIES`,
+  `ADMIN_PUBLIC_ORIGIN=https://...`.
 - Логи: `LogCapture` перехватывает `console.log/info/debug/warn/error` при старте
   панели, держит последние 2000 строк и опционально дублирует в `LOG_FILE`
-  (в compose: `/app/data/bot.log`). Живой хвост — SSE `/api/logs/stream`.
+  (в compose: `/app/data/bot.log`) с ротацией (`LOG_MAX_MB`, `LOG_BACKUPS`,
+  права 0600). Живой хвост — SSE `/api/logs/stream`. Docker logging драйвер
+  ограничен 10 МБ × 3 файла.
+- SSRF/валидация: `/api/queue/add` принимает только YouTube `webpageUrl` и id
+  `[A-Za-z0-9_-]{1,64}`, метаданные обрезаются; `players/test` принимает только
+  YouTube URL или поисковый запрос (оборачивается в `ytsearch1:`); `ytdlp.ts`
+  централизованно нормализует источники (`normalizeYtdlpSource`) — только
+  YouTube URL/`ytsearchN:`. Превью: whitelist Content-Type, потоковый лимит
+  512 КБ, LRU 100 записей/32 МБ, до 8 одновременных загрузок.
+- Sidecar `vinyl-preview`: только форматы JPEG/PNG/WebP, лимит пикселей
+  (`VINYL_MAX_PIXELS`, по умолчанию 16 млн), лимит соединений/потоков и таймауты,
+  сеть `vinyl` без выхода наружу (`internal: true`); `bgutil-provider` закреплён
+  на `2.0.2` и живёт в сети `egress`. Проверено на сервере: из `vinyl-preview`
+  внешний HTTP недоступен (ошибка сети), из `bgutil-provider` YouTube отвечает 200;
+  политику egress для `bgutil-provider` (домены/прокси) оценивать отдельной задачей.
 - Пул конфигураций: поверх `PLAYER_CANDIDATES` работает рантайм-реестр
   (порядок + выключенные) в `ytdlp.ts`; `configurePlayerPool(path)` загружает/сохраняет
   `data/admin-state.json` (повреждённый файл → дефолты с warning). `breakerSnapshot`
@@ -260,8 +292,12 @@ n-challenge с ~3–4 с до ~0.5 с на слабом CPU. Кэш лежит �
 - админ-панель: `ADMIN_USER`, `ADMIN_PASSWORD` (оба обязательны для включения),
   `ADMIN_BIND` (`127.0.0.1`), `ADMIN_PORT` (`8080`), `ADMIN_PUBLISH`
   (`127.0.0.1:8080`, только compose), `ADMIN_TLS_CERT`/`ADMIN_TLS_KEY`
-  (PEM, включают HTTPS), `LOG_FILE` (дублирование логов, в compose
-  `/app/data/bot.log`).
+  (PEM, включают HTTPS), `ADMIN_BEHIND_PROXY`, `ADMIN_TRUSTED_PROXIES`,
+  `ADMIN_PUBLIC_ORIGIN`, `ADMIN_ALLOW_INSECURE`, `ADMIN_ALLOW_RESTART`,
+  `LOG_FILE` (дублирование логов, в compose `/app/data/bot.log`),
+  `LOG_MAX_MB`/`LOG_BACKUPS` (ротация); Caddy: `ADMIN_DOMAIN`,
+  `CADDY_HTTP_PORT`/`CADDY_HTTPS_PORT`.
+- yt-dlp лимиты: `YTDLP_WORKERS`, `YTDLP_MAX_QUEUE`, `YTDLP_MAX_DOWNLOADS`.
 
 ## Разработка и проверки
 

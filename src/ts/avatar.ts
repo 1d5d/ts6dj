@@ -319,6 +319,53 @@ function shrinkPng(data: Uint8Array): Promise<Uint8Array | null> {
   });
 }
 
+const AVATAR_THUMB_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+
+async function readResponseLimited(response: Response, maxBytes: number): Promise<Uint8Array | null> {
+  const rawLength = response.headers.get("content-length");
+  if (rawLength !== null) {
+    const length = Number.parseInt(rawLength, 10);
+    if (Number.isFinite(length) && length > maxBytes) {
+      await response.body?.cancel().catch(() => undefined);
+      return null;
+    }
+  }
+  if (response.body === null) return null;
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value === undefined) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return null;
+      }
+      chunks.push(value);
+    }
+  } catch {
+    await reader.cancel().catch(() => undefined);
+    return null;
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // поток уже закрыт
+    }
+  }
+  if (total === 0) return null;
+  const result = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    result.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return result;
+}
+
 async function fetchThumbnail(id: string): Promise<Uint8Array | null> {
   if (!THUMB_ID_RE.test(id)) return null;
   for (const file of ["mqdefault.jpg", "hqdefault.jpg"]) {
@@ -330,9 +377,9 @@ async function fetchThumbnail(id: string): Promise<Uint8Array | null> {
       });
       if (!response.ok) continue;
       const contentType = (response.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
-      if (!contentType.startsWith("image/")) continue;
-      const data = new Uint8Array(await response.arrayBuffer());
-      if (data.byteLength === 0 || data.byteLength > AVATAR_MAX_BYTES) continue;
+      if (!AVATAR_THUMB_TYPES.has(contentType)) continue;
+      const data = await readResponseLimited(response, AVATAR_MAX_BYTES);
+      if (data === null) continue;
       if (imageContentType(data) === null) {
         console.warn(`[avatar] Превью ${id}/${file} не похоже на JPEG/PNG, пропускаю`);
         continue;
@@ -379,7 +426,12 @@ async function renderVinyl(
       console.warn(`[avatar] ${error}, использую обычное превью`);
       return { data: null, error };
     }
-    const data = new Uint8Array(await response.arrayBuffer());
+    const data = await readResponseLimited(response, AVATAR_MAX_BYTES * 4);
+    if (data === null) {
+      const error = "vinyl-preview вернул слишком большой ответ";
+      console.warn(`[avatar] ${error}, использую обычное превью`);
+      return { data: null, error };
+    }
     if (!isPng(data)) {
       const error = "vinyl-preview вернул повреждённый PNG";
       console.warn(`[avatar] ${error}, использую обычное превью`);
