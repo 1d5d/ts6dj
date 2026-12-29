@@ -27,8 +27,12 @@ header h1 { margin: 0; font-size: 18px; }
 .np-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .np-meta { color: var(--muted); font-size: 12px; }
 .transport { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.transport input[type="range"] { width: 110px; }
-.vol-label { width: 42px; color: var(--muted); font-size: 12px; }
+.vol-ctrl { display: flex; align-items: center; gap: 4px; }
+.vol-ctrl input[type="number"] { width: 64px; text-align: center; padding: 6px 4px; }
+.vol-ctrl #vol-step { width: 48px; }
+.vol-ctrl button { padding: 6px 9px; }
+.vol-unit { color: var(--muted); font-size: 12px; }
+.vol-step-label { color: var(--muted); font-size: 12px; display: flex; align-items: center; gap: 4px; margin-left: 4px; }
 
 nav { display: flex; gap: 4px; padding: 10px 18px 0; border-bottom: 1px solid var(--border); background: var(--panel); }
 .tab-btn { border-bottom-left-radius: 0; border-bottom-right-radius: 0; border-bottom: none; background: transparent; padding: 8px 14px; }
@@ -93,8 +97,15 @@ export const appHtml = `<!doctype html>
       <button id="btn-resume" title="Продолжить" class="hidden">▶</button>
       <button id="btn-skip" title="Следующий">⏭</button>
       <button id="btn-stop" title="Стоп и очистить очередь">⏹</button>
-      <input id="vol" type="range" min="0" max="150" step="1" title="Громкость">
-      <span id="vol-label" class="vol-label">—</span>
+      <div class="vol-ctrl" title="Громкость">
+        <button id="vol-minus" type="button" title="Уменьшить громкость">−</button>
+        <input id="vol" type="number" min="0" max="150" step="1" title="Громкость" aria-label="Громкость">
+        <span class="vol-unit">%</span>
+        <button id="vol-plus" type="button" title="Увеличить громкость">+</button>
+        <label class="vol-step-label" title="Шаг изменения громкости">шаг
+          <input id="vol-step" type="number" min="1" max="100" step="1" value="5" aria-label="Шаг изменения громкости">
+        </label>
+      </div>
       <label class="row" style="gap:4px"><input id="radio" type="checkbox"> радио</label>
       <button id="logout-btn" title="Выйти">Выйти</button>
     </div>
@@ -277,9 +288,14 @@ export const appJs = `'use strict';
       $('np-title').textContent = d.state === 'loading' ? 'Загрузка…' : 'Ничего не играет';
       $('np-meta').textContent = d.state ? ('состояние: ' + d.state) : 'бот не подключён';
     }
-    $('vol').max = d.volumeMax;
-    $('vol').value = d.volume == null ? 0 : d.volume;
-    $('vol-label').textContent = d.volume == null ? '—' : d.volume + '%';
+    var volInput = $('vol');
+    volInput.max = d.volumeMax;
+    if (document.activeElement !== volInput) {
+      volInput.value = d.volume == null ? '' : d.volume;
+    }
+    volInput.disabled = d.volume == null;
+    $('vol-minus').disabled = d.volume == null;
+    $('vol-plus').disabled = d.volume == null;
     $('radio').checked = !!d.radioEnabled;
     $('radio').disabled = d.radioEnabled == null;
     $('btn-pause').classList.toggle('hidden', d.state === 'paused');
@@ -579,12 +595,47 @@ export const appJs = `'use strict';
     if (!confirm('Остановить воспроизведение и очистить очередь?')) return;
     control({ action: 'stop' });
   });
-  $('vol').addEventListener('input', function () {
-    $('vol-label').textContent = $('vol').value + '%';
+  function volStep() {
+    var raw = parseInt($('vol-step').value, 10);
+    if (!isFinite(raw) || raw < 1) return 5;
+    return Math.min(raw, 100);
+  }
+  function normalizeVolStep() {
+    var step = volStep();
+    $('vol-step').value = step;
+    try { localStorage.setItem('ts6dj-vol-step', String(step)); } catch (e) { /* ignore */ }
+  }
+  function applyVolume(value) {
+    var d = state.data;
+    var max = d && d.volumeMax != null ? d.volumeMax : 150;
+    var next = Math.round(Number(value));
+    if (!isFinite(next)) {
+      if (d && d.volume != null) $('vol').value = d.volume;
+      return;
+    }
+    next = Math.max(0, Math.min(max, next));
+    $('vol').value = next;
+    control({ volume: next });
+  }
+  function changeVolume(delta) {
+    var current = parseInt($('vol').value, 10);
+    if (!isFinite(current)) current = state.data && state.data.volume != null ? state.data.volume : 0;
+    applyVolume(current + delta);
+  }
+  $('vol-minus').addEventListener('click', function () { changeVolume(-volStep()); });
+  $('vol-plus').addEventListener('click', function () { changeVolume(volStep()); });
+  $('vol').addEventListener('keydown', function (ev) {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      applyVolume($('vol').value);
+    }
   });
-  $('vol').addEventListener('change', function () {
-    control({ volume: parseInt($('vol').value, 10) });
-  });
+  $('vol').addEventListener('change', function () { applyVolume($('vol').value); });
+  $('vol-step').addEventListener('change', normalizeVolStep);
+  try {
+    var savedStep = parseInt(localStorage.getItem('ts6dj-vol-step') || '', 10);
+    if (isFinite(savedStep) && savedStep >= 1) $('vol-step').value = Math.min(savedStep, 100);
+  } catch (e) { /* ignore */ }
   $('radio').addEventListener('change', function () {
     control({ radio: $('radio').checked });
   });

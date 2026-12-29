@@ -456,7 +456,12 @@ describe("админ-панель: API", () => {
     expect(page.status).toBe(200);
     expect(page.headers.get("content-security-policy")).toContain("default-src 'self'");
     expect(page.headers.get("x-frame-options")).toBe("DENY");
-    expect(await page.text()).toContain("ts6dj");
+    const pageHtml = await page.text();
+    expect(pageHtml).toContain("ts6dj");
+    expect(pageHtml).toContain('id="vol-step"');
+    expect(pageHtml).toContain('id="vol-plus"');
+    expect(pageHtml).toContain('id="vol-minus"');
+    expect(pageHtml).not.toContain('type="range"');
     const js = await fetch(`http://127.0.0.1:${ctx.port}/app.js`);
     expect(js.status).toBe(200);
     const css = await fetch(`http://127.0.0.1:${ctx.port}/app.css`);
