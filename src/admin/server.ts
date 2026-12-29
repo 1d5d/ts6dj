@@ -20,6 +20,12 @@ import {
   type CandidateProbeResult,
 } from "../audio/ytdlp.js";
 import { enqueueTracks } from "../queue/enqueue.js";
+import {
+  VINYL_MODES,
+  isVinylMode,
+  type AvatarPreview,
+  type VinylMode,
+} from "../ts/avatar.js";
 import { Auth } from "./auth.js";
 import type { LogCapture, LogLine } from "./logcapture.js";
 import { appCss, appHtml, appJs } from "./ui.js";
@@ -38,6 +44,9 @@ export interface AdminDeps {
   readonly getController: () => MusicController | null;
   readonly isTsConnected: () => boolean;
   readonly onRestart: () => void;
+  readonly getAvatarMode: () => VinylMode;
+  readonly setAvatarMode: (mode: VinylMode) => Promise<void>;
+  readonly getAvatarPreview: () => AvatarPreview | null;
 }
 
 export interface AdminServer {
@@ -260,6 +269,7 @@ async function handleState(deps: AdminDeps, res: ServerResponse): Promise<void> 
   const { config } = deps;
   const controller = deps.getController();
   const info = controller?.nowPlayingInfo ?? null;
+  const avatarPreview = deps.getAvatarPreview();
   let cache: { files: number; bytes: number; maxBytes: number } | null = null;
   if (controller !== null) {
     try {
@@ -305,6 +315,22 @@ async function handleState(deps: AdminDeps, res: ServerResponse): Promise<void> 
     ytdlp: ytdlpRuntimeInfo(),
     log: { buffered: deps.capture.size, file: config.logFile ?? null },
     ts: { host: config.host, channel: config.channel, nickname: config.nickname },
+    avatar: {
+      mode: deps.getAvatarMode(),
+      modes: [...VINYL_MODES],
+      vinylEnabled: config.vinylPreviewUrl !== undefined,
+      preview:
+        avatarPreview === null
+          ? null
+          : {
+              trackId: avatarPreview.trackId,
+              source: avatarPreview.source,
+              mode: avatarPreview.mode,
+              contentType: avatarPreview.contentType,
+              bytes: avatarPreview.bytes,
+              version: avatarPreview.version,
+            },
+    },
   });
 }
 
@@ -444,6 +470,33 @@ async function handlePlayer(deps: AdminDeps, req: IncomingMessage, res: ServerRe
   sendJson(res, 200, result);
 }
 
+async function handleAvatarMode(deps: AdminDeps, req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const body = await readJsonObject(req);
+  if (!body.ok) return sendError(res, body.status, body.error);
+  const mode = body.value["mode"];
+  if (!isVinylMode(mode)) {
+    return sendError(res, 400, `неизвестный режим; доступны: ${VINYL_MODES.join(", ")}`);
+  }
+  try {
+    await deps.setAvatarMode(mode);
+  } catch (error) {
+    return sendError(res, 502, error instanceof Error ? error.message : "не удалось применить режим");
+  }
+  sendJson(res, 200, { ok: true, mode: deps.getAvatarMode() });
+}
+
+function handleAvatarPreview(deps: AdminDeps, res: ServerResponse): void {
+  const preview = deps.getAvatarPreview();
+  if (preview === null) return sendError(res, 404, "превью аватарки пока недоступно");
+  const data = Buffer.from(preview.data);
+  res.writeHead(200, {
+    "Content-Type": preview.contentType,
+    "Content-Length": String(data.length),
+    "Cache-Control": "no-store",
+  });
+  res.end(data);
+}
+
 function handleLogStream(deps: AdminDeps, url: URL, req: IncomingMessage, res: ServerResponse): void {
   const sinceRaw = Number.parseInt(url.searchParams.get("since") ?? "0", 10);
   const sinceId = Number.isFinite(sinceRaw) && sinceRaw > 0 ? sinceRaw : 0;
@@ -578,6 +631,8 @@ async function handleRequest(
     return await handleQueueMutation(path, deps, req, res);
   }
   if (method === "POST" && path === "/api/player") return await handlePlayer(deps, req, res);
+  if (method === "POST" && path === "/api/avatar/mode") return await handleAvatarMode(deps, req, res);
+  if (method === "GET" && path === "/api/avatar/preview") return handleAvatarPreview(deps, res);
 
   if (method === "GET" && path === "/api/logs") {
     const sinceRaw = Number.parseInt(url.searchParams.get("since") ?? "0", 10);

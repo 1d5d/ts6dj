@@ -6,7 +6,15 @@ import { configurePlayerPool, prewarmYtdlp } from "./audio/ytdlp.js";
 import { loadConfig } from "./config.js";
 import { LogCapture } from "./admin/logcapture.js";
 import { startAdminServer, type AdminServer } from "./admin/server.js";
-import { applyTrackAvatar, clearBotAvatar } from "./ts/avatar.js";
+import {
+  applyTrackAvatar,
+  clearBotAvatar,
+  configureAvatarState,
+  getVinylMode,
+  setVinylMode,
+  type AvatarPreview,
+  type VinylMode,
+} from "./ts/avatar.js";
 import { ru } from "./i18n/ru.js";
 import type { Client } from "@honeybbq/teamspeak/client";
 import { join } from "node:path";
@@ -21,6 +29,8 @@ async function main(): Promise<void> {
 
   // Рантайм-настройки пула конфигураций YouTube (порядок/выключенные кандидаты).
   configurePlayerPool(join(config.dataDir, "admin-state.json"));
+  // Настройки аватарки (режим пластинки vinyl-preview).
+  configureAvatarState(join(config.dataDir, "avatar-state.json"));
 
   const shutdown = (signal: string): void => {
     console.log(`\n[ts6dj] Получен ${signal}, останавливаюсь...`);
@@ -31,25 +41,6 @@ async function main(): Promise<void> {
   };
   process.on("SIGINT", () => shutdown("SIGINT"));
   process.on("SIGTERM", () => shutdown("SIGTERM"));
-
-  // Админ-панель (включается, только если заданы ADMIN_USER и ADMIN_PASSWORD).
-  if (config.adminEnabled) {
-    const capture = new LogCapture({ maxLines: 2000, file: config.logFile });
-    capture.install();
-    try {
-      admin = await startAdminServer({
-        config,
-        capture,
-        getController: () => controller,
-        isTsConnected: () => tsConnected,
-        onRestart: () => shutdown("RESTART"),
-      });
-    } catch (error) {
-      console.error("[admin] Не удалось запустить панель:", (error as Error).message);
-    }
-  } else {
-    console.log("[admin] Панель выключена (не заданы ADMIN_USER/ADMIN_PASSWORD)");
-  }
 
   // Поднимаем тёплый yt-dlp воркер заранее, чтобы импорт Python не попадал
   // в задержку первого запроса.
@@ -85,53 +76,114 @@ async function main(): Promise<void> {
   let avatarHasWanted = false;
   let avatarLastKnown = false;
   let avatarLastId: string | null = null;
+  let avatarRevision = 0;
+  let avatarPreview: AvatarPreview | null = null;
+  let avatarPreviewVersion = 0;
+  const avatarWaiters: Array<() => void> = [];
+
+  const setPreview = (next: Omit<AvatarPreview, "version"> | null): void => {
+    avatarPreview =
+      next === null ? null : { ...next, version: ++avatarPreviewVersion };
+  };
 
   const applyAvatar = async (c: Client, id: string | null): Promise<void> => {
     if (id === null) {
       const transport = await clearBotAvatar(c);
+      setPreview(null);
       console.log(`[avatar] Аватар очищен (${transport})`);
       return;
     }
-    const result = await applyTrackAvatar(c, id, { vinylPreviewUrl: config.vinylPreviewUrl });
+    const mode = getVinylMode();
+    const result = await applyTrackAvatar(c, id, {
+      vinylPreviewUrl: config.vinylPreviewUrl,
+      vinylMode: mode,
+    });
     if (result === null) {
       const transport = await clearBotAvatar(c);
+      setPreview(null);
       console.warn(`[avatar] Превью для ${id} не найдено — аватар очищен (${transport})`);
       return;
     }
+    setPreview({
+      trackId: id,
+      source: result.source,
+      mode: result.source === "vinyl" ? mode : null,
+      contentType: result.contentType,
+      bytes: result.bytes,
+      data: result.data,
+    });
+    const modeSuffix = result.source === "vinyl" ? ` · mode ${mode}` : "";
     console.log(
-      `[avatar] Аватар: ${id} · ${result.source} · ${result.transport} · ${result.bytes} Б · md5 ${result.md5.slice(0, 8)}`,
+      `[avatar] Аватар: ${id} · ${result.source}${modeSuffix} · ${result.transport} · ${result.bytes} Б · md5 ${result.md5.slice(0, 8)}`,
     );
   };
 
-  const requestAvatar = (id: string | null): void => {
-    avatarWanted = id;
-    avatarHasWanted = true;
-    if (avatarRunning) return;
-    avatarRunning = true;
-    void (async () => {
-      try {
-        while (avatarHasWanted) {
-          const target = avatarWanted;
-          avatarHasWanted = false;
-          if (avatarLastKnown && avatarLastId === target) continue;
-          const c = client;
-          if (c === null) continue;
-          try {
-            await applyAvatar(c, target);
-            avatarLastId = target;
-            avatarLastKnown = true;
-          } catch (error) {
-            console.warn(
-              "[avatar] Не удалось обновить аватар:",
-              error instanceof Error ? error.message : String(error),
-            );
+  const requestAvatar = (id: string | null): Promise<void> =>
+    new Promise((resolve) => {
+      avatarWanted = id;
+      avatarHasWanted = true;
+      avatarWaiters.push(resolve);
+      if (avatarRunning) return;
+      avatarRunning = true;
+      void (async () => {
+        try {
+          while (avatarHasWanted) {
+            const target = avatarWanted;
+            avatarHasWanted = false;
+            if (avatarLastKnown && avatarLastId === target) continue;
+            const c = client;
+            if (c === null) continue;
+            const revision = avatarRevision;
+            try {
+              await applyAvatar(c, target);
+              if (revision === avatarRevision) {
+                avatarLastId = target;
+                avatarLastKnown = true;
+              }
+            } catch (error) {
+              console.warn(
+                "[avatar] Не удалось обновить аватар:",
+                error instanceof Error ? error.message : String(error),
+              );
+            }
           }
+        } finally {
+          avatarRunning = false;
+          const waiters = avatarWaiters.splice(0);
+          for (const wake of waiters) wake();
         }
-      } finally {
-        avatarRunning = false;
-      }
-    })();
+      })();
+    });
+
+  const changeAvatarMode = async (mode: VinylMode): Promise<void> => {
+    setVinylMode(mode);
+    avatarRevision++;
+    avatarLastKnown = false;
+    const id = controller?.nowPlayingInfo?.track.id;
+    if (id !== undefined && id.length > 0) await requestAvatar(id);
   };
+
+  // Админ-панель (включается, только если заданы ADMIN_USER и ADMIN_PASSWORD).
+  if (config.adminEnabled) {
+    const capture = new LogCapture({ maxLines: 2000, file: config.logFile });
+    capture.install();
+    try {
+      admin = await startAdminServer({
+        config,
+        capture,
+        getController: () => controller,
+        isTsConnected: () => tsConnected,
+        onRestart: () => shutdown("RESTART"),
+        getAvatarMode: () => getVinylMode(),
+        setAvatarMode: changeAvatarMode,
+        getAvatarPreview: () => avatarPreview,
+      });
+    } catch (error) {
+      console.error("[admin] Не удалось запустить панель:", (error as Error).message);
+    }
+  } else {
+    console.log("[admin] Панель выключена (не заданы ADMIN_USER/ADMIN_PASSWORD)");
+  }
 
   const connected = async (c: Client, reconnected: boolean): Promise<void> => {
     client = c;

@@ -145,7 +145,7 @@ n-challenge с ~3–4 с до ~0.5 с на слабом CPU. Кэш лежит �
   `ADMIN_TLS_CERT`+`ADMIN_TLS_KEY`), статика инлайном в `src/admin/ui.ts` (в Docker
   копируется только `dist/`). API: состояние, очередь (add/search/remove/move/clear),
   плеер (pause/resume/skip/stop/volume/radio), логи (буфер + SSE), пул конфигураций
-  (toggle/order/reset/test), очистка кэша, перезапуск.
+  (toggle/order/reset/test), аватарка (режим + превью), очистка кэша, перезапуск.
 - Авторизация: форма входа → сессия в памяти (cookie `HttpOnly; SameSite=Strict`,
   `Secure` при HTTPS, TTL 12 ч), сравнение пароля timing-safe, 5 неудачных попыток
   с IP → блок 5 минут. CSRF: заголовок `X-Requested-With: ts6dj-admin` + сверка
@@ -168,6 +168,13 @@ n-challenge с ~3–4 с до ~0.5 с на слабом CPU. Кэш лежит �
   записей, `Cache-Control: private, max-age=86400, immutable`. UI показывает
   превью в поиске, очереди и шапке; при ошибке `img` скрывается. Клиенту доступ
   к YouTube не нужен, CSP не расширяется (same-origin).
+- Аватарка: карточка на вкладке «Статус» — select режима vinyl-preview
+  (`stretch`/`crop`/`contain`/`ring`, по умолчанию `stretch`) и превью последнего
+  сгенерированного изображения. `POST /api/avatar/mode` сохраняет режим в
+  `data/avatar-state.json`, перегенерирует аватар текущего трека и ждёт результат;
+  `GET /api/avatar/preview` отдаёт PNG/JPEG (auth, `no-store`). Смена режима
+  инвалидирует `avatarLastKnown` по revision, чтобы старая генерация не считалась
+  актуальной; при ошибке vinyl-preview превью показывает обычное превью трека.
 - Правки контроллера для панели: `Queue.moveAt`/`moveInQueue`, `cacheStats`,
   `clearCache` (файл текущего трека сохраняется), полный `nowPlayingInfo` с `id`/
   `webpageUrl`, `positionSec`. `stopAll()` и `skip()` сбрасывают `loading` и
@@ -226,7 +233,7 @@ n-challenge с ~3–4 с до ~0.5 с на слабом CPU. Кэш лежит �
 ```bash
 npm ci
 npm run typecheck
-npm test            # 103 теста: парсинг, очередь, кэш, чат, контроллер, ffmpeg, админ-панель, аватар
+npm test            # 106 тестов: парсинг, очередь, кэш, чат, контроллер, ffmpeg, админ-панель, аватар
 npm run build
 npm run dev         # tsx + .env
 ```

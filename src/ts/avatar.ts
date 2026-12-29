@@ -1,4 +1,6 @@
 import { spawn } from "node:child_process";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { ServerExtension } from "@honeybbq/teamspeak";
 import type { Client } from "@honeybbq/teamspeak/client";
 import { removeAvatar, uploadAvatar } from "@honeybbq/teamspeak/file/classic";
@@ -11,12 +13,23 @@ const THUMB_TIMEOUT_MS = 5_000;
 const VINYL_TIMEOUT_MS = 5_000;
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
 
+/** Режимы наложения vinyl-preview. */
+export const VINYL_MODES = ["crop", "contain", "ring", "stretch"] as const;
+export type VinylMode = (typeof VINYL_MODES)[number];
+export const DEFAULT_VINYL_MODE: VinylMode = "stretch";
+
+export function isVinylMode(value: unknown): value is VinylMode {
+  return typeof value === "string" && (VINYL_MODES as readonly string[]).includes(value);
+}
+
 export type AvatarTransport = "s3" | "classic";
 export type AvatarSource = "thumbnail" | "vinyl";
 
 export interface AvatarOptions {
   /** Адрес сервиса vinyl-preview; если задан, превью рендерится на пластинку. */
   readonly vinylPreviewUrl?: string | undefined;
+  /** Режим наложения пластинки (по умолчанию stretch). */
+  readonly vinylMode?: VinylMode | undefined;
 }
 
 export interface AvatarApplyResult {
@@ -24,6 +37,67 @@ export interface AvatarApplyResult {
   readonly source: AvatarSource;
   readonly md5: string;
   readonly bytes: number;
+  readonly contentType: "image/png" | "image/jpeg";
+  readonly data: Uint8Array;
+}
+
+/** Последний сгенерированный аватар — для превью в админ-панели. */
+export interface AvatarPreview {
+  readonly trackId: string;
+  readonly source: AvatarSource;
+  readonly mode: VinylMode | null;
+  readonly contentType: "image/png" | "image/jpeg";
+  readonly bytes: number;
+  readonly data: Uint8Array;
+  readonly version: number;
+}
+
+let avatarStateFile: string | null = null;
+let vinylMode: VinylMode = DEFAULT_VINYL_MODE;
+
+function persistAvatarState(): void {
+  if (avatarStateFile === null) return;
+  const tmp = `${avatarStateFile}.${process.pid}.tmp`;
+  try {
+    mkdirSync(dirname(avatarStateFile), { recursive: true });
+    writeFileSync(tmp, `${JSON.stringify({ vinylMode }, null, 2)}\n`, { mode: 0o600 });
+    renameSync(tmp, avatarStateFile);
+  } catch (error) {
+    rmSync(tmp, { force: true });
+    console.warn(
+      `[avatar] Не удалось сохранить настройки в ${avatarStateFile}:`,
+      (error as Error).message,
+    );
+  }
+}
+
+/** Загружает настройки аватарки (режим пластинки) из файла; null — только в памяти. */
+export function configureAvatarState(stateFile: string | null): void {
+  avatarStateFile = stateFile;
+  vinylMode = DEFAULT_VINYL_MODE;
+  if (stateFile === null) return;
+  try {
+    const raw = JSON.parse(readFileSync(stateFile, "utf8")) as { vinylMode?: unknown };
+    if (isVinylMode(raw.vinylMode)) vinylMode = raw.vinylMode;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      console.warn(
+        `[avatar] Не удалось прочитать ${stateFile}, использую режим ${DEFAULT_VINYL_MODE}:`,
+        (error as Error).message,
+      );
+    }
+  }
+}
+
+export function getVinylMode(): VinylMode {
+  return vinylMode;
+}
+
+/** Меняет режим пластинки и сохраняет его, если задан файл настроек. */
+export function setVinylMode(mode: VinylMode): VinylMode {
+  vinylMode = mode;
+  persistAvatarState();
+  return vinylMode;
 }
 
 function supportsS3(client: Client): boolean {
@@ -142,9 +216,13 @@ async function fetchThumbnail(id: string): Promise<Uint8Array | null> {
   return null;
 }
 
-/** Отправляет превью в vinyl-preview и возвращает PNG с пластинкой (режим stretch). */
-async function renderVinyl(baseUrl: string, thumbnail: Uint8Array): Promise<Uint8Array | null> {
-  const url = `${baseUrl.replace(/\/+$/, "")}/api/vinyl?mode=stretch`;
+/** Отправляет превью в vinyl-preview и возвращает PNG с пластинкой в выбранном режиме. */
+async function renderVinyl(
+  baseUrl: string,
+  thumbnail: Uint8Array,
+  mode: VinylMode,
+): Promise<Uint8Array | null> {
+  const url = `${baseUrl.replace(/\/+$/, "")}/api/vinyl?mode=${encodeURIComponent(mode)}`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), VINYL_TIMEOUT_MS);
   try {
@@ -217,17 +295,20 @@ export async function applyTrackAvatar(
 
   let data = thumbnail;
   let source: AvatarSource = "thumbnail";
+  let contentType: "image/png" | "image/jpeg" = "image/jpeg";
   const vinylUrl = options.vinylPreviewUrl;
   if (vinylUrl !== undefined && vinylUrl.length > 0) {
-    const rendered = await renderVinyl(vinylUrl, thumbnail);
+    const mode = options.vinylMode ?? DEFAULT_VINYL_MODE;
+    const rendered = await renderVinyl(vinylUrl, thumbnail, mode);
     if (rendered !== null) {
       data = rendered;
       source = "vinyl";
+      contentType = "image/png";
     }
   }
 
   const { transport, md5 } = await uploadAvatarBytes(client, data);
-  return { transport, source, md5, bytes: data.byteLength };
+  return { transport, source, md5, bytes: data.byteLength, contentType, data };
 }
 
 /** Удаляет аватар бота. */

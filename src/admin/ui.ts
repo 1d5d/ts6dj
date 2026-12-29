@@ -67,6 +67,12 @@ th { color: var(--muted); font-weight: 500; font-size: 12px; }
 .status-grid { display: grid; grid-template-columns: max-content 1fr; gap: 8px 18px; }
 .status-grid .k { color: var(--muted); }
 .status-grid .v { overflow-wrap: anywhere; }
+.avatar-layout { display: flex; gap: 18px; align-items: flex-start; flex-wrap: wrap; }
+.avatar-preview-box { width: 220px; height: 220px; border: 1px solid var(--border); border-radius: 10px; background: repeating-conic-gradient(#1c2128 0% 25%, #15191f 0% 50%) 50% / 20px 20px; display: flex; align-items: center; justify-content: center; overflow: hidden; flex: none; }
+.avatar-preview { width: 100%; height: 100%; object-fit: contain; display: block; }
+.avatar-side { display: flex; flex-direction: column; gap: 10px; min-width: 220px; }
+.avatar-side p { margin: 0; }
+.avatar-mode-label { display: flex; align-items: center; gap: 8px; color: var(--muted); }
 `;
 
 export const appHtml = `<!doctype html>
@@ -193,6 +199,27 @@ export const appHtml = `<!doctype html>
         <div id="status-grid" class="status-grid"></div>
       </div>
       <div class="card">
+        <h2>Аватарка</h2>
+        <div class="avatar-layout">
+          <div class="avatar-preview-box">
+            <img id="avatar-preview" class="avatar-preview hidden" alt="Превью аватарки">
+            <span id="avatar-empty" class="muted">Нет превью</span>
+          </div>
+          <div class="avatar-side">
+            <label class="avatar-mode-label">Режим обработки
+              <select id="avatar-mode">
+                <option value="stretch">Растянуть</option>
+                <option value="crop">Кадр</option>
+                <option value="contain">Вся картинка</option>
+                <option value="ring">По кругу</option>
+              </select>
+            </label>
+            <p id="avatar-meta" class="muted"></p>
+            <p id="avatar-status" class="muted"></p>
+          </div>
+        </div>
+      </div>
+      <div class="card">
         <h2>Обслуживание</h2>
         <div class="row">
           <button id="cache-clear">Очистить кэш треков</button>
@@ -219,6 +246,7 @@ export const appJs = `'use strict';
     sse: null,
     players: [],
     testTasks: {},
+    avatarBusy: false,
     timer: null
   };
   function $(id) { return document.getElementById(id); }
@@ -574,7 +602,59 @@ export const appJs = `'use strict';
       return '<div class="k">' + esc(r[0]) + '</div><div class="v">' + esc(r[1]) + '</div>';
     }).join('');
     $('cache-clear').disabled = !d.cache;
+    renderAvatar(d);
   }
+  function avatarModeLabel(mode) {
+    var labels = { stretch: 'Растянуть', crop: 'Кадр', contain: 'Вся картинка', ring: 'По кругу' };
+    return labels[mode] || mode || '—';
+  }
+  function renderAvatar(d) {
+    var av = d.avatar || {};
+    var modeSelect = $('avatar-mode');
+    if (document.activeElement !== modeSelect && av.mode) modeSelect.value = av.mode;
+    modeSelect.disabled = !av.vinylEnabled || state.avatarBusy;
+    if (!av.vinylEnabled) {
+      $('avatar-status').textContent = 'vinyl-preview не настроен';
+      return;
+    }
+    var img = $('avatar-preview');
+    var empty = $('avatar-empty');
+    if (av.preview) {
+      var src = '/api/avatar/preview?v=' + encodeURIComponent(av.preview.version);
+      if (img.getAttribute('data-src') !== src) {
+        img.setAttribute('data-src', src);
+        img.src = src;
+      }
+      img.classList.remove('hidden');
+      empty.classList.add('hidden');
+      var source = av.preview.source === 'vinyl' ? 'пластинка' : 'обычное превью';
+      $('avatar-meta').textContent = source + ' · режим: ' + avatarModeLabel(av.preview.mode) + ' · ' + fmtBytes(av.preview.bytes);
+    } else {
+      img.classList.add('hidden');
+      img.removeAttribute('src');
+      img.removeAttribute('data-src');
+      empty.classList.remove('hidden');
+      empty.textContent = d.nowPlaying ? 'Готовлю превью…' : 'Появится, когда заиграет трек';
+      $('avatar-meta').textContent = '';
+    }
+  }
+  $('avatar-mode').addEventListener('change', function () {
+    var mode = $('avatar-mode').value;
+    state.avatarBusy = true;
+    $('avatar-mode').disabled = true;
+    $('avatar-status').textContent = 'Применяю…';
+    api('POST', '/api/avatar/mode', { mode: mode }).then(function (res) {
+      if (state.data && state.data.avatar) state.data.avatar.mode = res.mode;
+      $('avatar-status').textContent = 'Режим применён';
+      return refresh();
+    }).catch(function (err) {
+      $('avatar-status').textContent = 'Ошибка: ' + err.message;
+      return refresh();
+    }).finally(function () {
+      state.avatarBusy = false;
+      if (state.data && state.data.avatar) $('avatar-mode').disabled = !state.data.avatar.vinylEnabled;
+    });
+  });
   $('cache-clear').addEventListener('click', function () {
     if (!confirm('Очистить кэш треков? Текущий трек не будет удалён.')) return;
     api('POST', '/api/cache/clear').then(function (res) {

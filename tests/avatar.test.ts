@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Client } from "@honeybbq/teamspeak/client";
 
 const mocks = vi.hoisted(() => ({
@@ -17,7 +20,15 @@ vi.mock("@honeybbq/teamspeak/file/classic", () => ({
   removeAvatar: mocks.removeAvatar,
 }));
 
-import { AVATAR_MAX_BYTES, applyTrackAvatar, clearBotAvatar } from "../src/ts/avatar.js";
+import {
+  AVATAR_MAX_BYTES,
+  applyTrackAvatar,
+  clearBotAvatar,
+  configureAvatarState,
+  getVinylMode,
+  isVinylMode,
+  setVinylMode,
+} from "../src/ts/avatar.js";
 
 const fakeClient = (extensions: string[] = []): Client =>
   ({ serverCapabilities: { extensions } }) as unknown as Client;
@@ -32,6 +43,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  configureAvatarState(null);
 });
 
 const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
@@ -49,6 +61,8 @@ describe("аватар из превью трека", () => {
       source: "thumbnail",
       md5: "deadbeef",
       bytes: 3,
+      contentType: "image/jpeg",
+      data: new Uint8Array([1, 2, 3]),
     });
     expect(fetchMock).toHaveBeenCalledWith(
       "https://i.ytimg.com/vi/abcdefghijk/mqdefault.jpg",
@@ -63,17 +77,18 @@ describe("аватар из превью трека", () => {
     mocks.uploadAvatar.mockResolvedValue("classic-md5");
 
     const classic = await applyTrackAvatar(fakeClient([]), "abcdefghijk");
-    expect(classic).toEqual({
+    expect(classic).toMatchObject({
       transport: "classic",
       source: "thumbnail",
       md5: "classic-md5",
       bytes: 1,
+      contentType: "image/jpeg",
     });
 
     mocks.uploadS3Avatar.mockRejectedValueOnce(new Error("s3 недоступен"));
     mocks.uploadAvatar.mockResolvedValue("fallback-md5");
     const fallback = await applyTrackAvatar(fakeClient(["s3"]), "abcdefghij2");
-    expect(fallback).toEqual({
+    expect(fallback).toMatchObject({
       transport: "classic",
       source: "thumbnail",
       md5: "fallback-md5",
@@ -129,12 +144,14 @@ describe("аватар из превью трека", () => {
     const result = await applyTrackAvatar(fakeClient([]), "abcdefghij5", {
       vinylPreviewUrl: "http://vinyl-preview:8000/",
     });
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       transport: "classic",
       source: "vinyl",
       md5: "vinyl-md5",
       bytes: pngBytes.byteLength,
+      contentType: "image/png",
     });
+    expect(result?.data).toEqual(pngBytes);
 
     const vinylCall = fetchMock.mock.calls.find(([url]) => String(url).includes("/api/vinyl"));
     expect(vinylCall?.[0]).toBe("http://vinyl-preview:8000/api/vinyl?mode=stretch");
@@ -161,12 +178,14 @@ describe("аватар из превью трека", () => {
     const down = await applyTrackAvatar(fakeClient([]), "abcdefghij6", {
       vinylPreviewUrl: "http://vinyl-preview:8000",
     });
-    expect(down).toEqual({
+    expect(down).toMatchObject({
       transport: "classic",
       source: "thumbnail",
       md5: "plain-md5",
       bytes: 2,
+      contentType: "image/jpeg",
     });
+    expect(down?.data).toEqual(thumb);
     expect(mocks.uploadAvatar).toHaveBeenLastCalledWith(expect.anything(), thumb);
     expect(warn).toHaveBeenCalled();
 
@@ -177,6 +196,47 @@ describe("аватар из превью трека", () => {
     });
     expect(broken?.source).toBe("thumbnail");
     expect(mocks.uploadAvatar).toHaveBeenLastCalledWith(expect.anything(), thumb);
+  });
+
+  it("передаёт в vinyl-preview выбранный режим", async () => {
+    const thumb = new Uint8Array([11, 22]);
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.startsWith("https://i.ytimg.com/")) return imageResponse(thumb);
+      return new Response(pngBytes, { status: 200, headers: { "Content-Type": "image/png" } });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    mocks.uploadAvatar.mockResolvedValue("ring-md5");
+
+    const result = await applyTrackAvatar(fakeClient([]), "abcdefghij8", {
+      vinylPreviewUrl: "http://vinyl-preview:8000",
+      vinylMode: "ring",
+    });
+    expect(result?.source).toBe("vinyl");
+    const vinylCall = fetchMock.mock.calls.find(([url]) => String(url).includes("/api/vinyl"));
+    expect(vinylCall?.[0]).toBe("http://vinyl-preview:8000/api/vinyl?mode=ring");
+  });
+
+  it("сохраняет и загружает режим пластинки", () => {
+    const dir = mkdtempSync(join(tmpdir(), "ts6dj-avatar-"));
+    const file = join(dir, "avatar-state.json");
+    try {
+      configureAvatarState(file);
+      expect(getVinylMode()).toBe("stretch");
+      expect(setVinylMode("contain")).toBe("contain");
+      expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ vinylMode: "contain" });
+
+      configureAvatarState(file);
+      expect(getVinylMode()).toBe("contain");
+
+      configureAvatarState(null);
+      expect(getVinylMode()).toBe("stretch");
+      expect(isVinylMode("crop")).toBe(true);
+      expect(isVinylMode("bogus")).toBe(false);
+    } finally {
+      configureAvatarState(null);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("очищает аватар подходящим транспортом", async () => {

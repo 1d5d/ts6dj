@@ -6,6 +6,7 @@ import type { Config } from "../src/config.js";
 import type { MusicController, PlayMode, SkipResult } from "../src/controller.js";
 import type { QueuedTrack } from "../src/queue/queue.js";
 import type { TrackInfo } from "../src/audio/ytdlp.js";
+import type { AvatarPreview, VinylMode } from "../src/ts/avatar.js";
 import { Auth } from "../src/admin/auth.js";
 import { LogCapture } from "../src/admin/logcapture.js";
 import { startAdminServer, type AdminServer } from "../src/admin/server.js";
@@ -142,6 +143,7 @@ function baseConfig(overrides: Partial<Config> = {}): Config {
     adminTlsCert: undefined,
     adminTlsKey: undefined,
     logFile: undefined,
+    vinylPreviewUrl: undefined,
     ...overrides,
   };
 }
@@ -152,6 +154,9 @@ interface TestContext {
   capture: LogCapture;
   controller: MusicController | null;
   restarts: number;
+  avatarMode: VinylMode;
+  avatarPreview: AvatarPreview | null;
+  avatarModeChanges: VinylMode[];
 }
 
 async function startTestServer(overrides: Partial<Config> = {}): Promise<TestContext> {
@@ -160,6 +165,9 @@ async function startTestServer(overrides: Partial<Config> = {}): Promise<TestCon
     capture,
     controller: new FakeController() as unknown as MusicController | null,
     restarts: 0,
+    avatarMode: "stretch" as VinylMode,
+    avatarPreview: null as AvatarPreview | null,
+    avatarModeChanges: [] as VinylMode[],
   } as TestContext;
   ctx.admin = await startAdminServer({
     config: baseConfig(overrides),
@@ -169,6 +177,15 @@ async function startTestServer(overrides: Partial<Config> = {}): Promise<TestCon
     onRestart: () => {
       ctx.restarts++;
     },
+    getAvatarMode: () => ctx.avatarMode,
+    setAvatarMode: async (mode) => {
+      ctx.avatarMode = mode;
+      ctx.avatarModeChanges.push(mode);
+      if (ctx.avatarPreview !== null) {
+        ctx.avatarPreview = { ...ctx.avatarPreview, mode, version: ctx.avatarPreview.version + 1 };
+      }
+    },
+    getAvatarPreview: () => ctx.avatarPreview,
   });
   ctx.port = ctx.admin.port;
   return ctx;
@@ -343,6 +360,61 @@ describe("админ-панель: API", () => {
     expect(empty.status).toBe(400);
   });
 
+  it("аватарка: режим, превью и валидация", async () => {
+    const initial = await request(ctx.port, "GET", "/api/state", { cookie });
+    expect(initial.json.avatar).toEqual({
+      mode: "stretch",
+      modes: ["crop", "contain", "ring", "stretch"],
+      vinylEnabled: false,
+      preview: null,
+    });
+
+    const noPreview = await request(ctx.port, "GET", "/api/avatar/preview", { cookie });
+    expect(noPreview.status).toBe(404);
+    const unauth = await fetch(`http://127.0.0.1:${ctx.port}/api/avatar/preview`);
+    expect(unauth.status).toBe(401);
+
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 5, 6]);
+    ctx.avatarPreview = {
+      trackId: "cur",
+      source: "vinyl",
+      mode: "stretch",
+      contentType: "image/png",
+      bytes: png.byteLength,
+      data: png,
+      version: 1,
+    };
+    const state = await request(ctx.port, "GET", "/api/state", { cookie });
+    expect(state.json.avatar.preview).toEqual({
+      trackId: "cur",
+      source: "vinyl",
+      mode: "stretch",
+      contentType: "image/png",
+      bytes: png.byteLength,
+      version: 1,
+    });
+    const preview = await fetch(`http://127.0.0.1:${ctx.port}/api/avatar/preview`, {
+      headers: { Cookie: cookie },
+    });
+    expect(preview.status).toBe(200);
+    expect(preview.headers.get("content-type")).toBe("image/png");
+    expect(preview.headers.get("cache-control")).toBe("no-store");
+    expect(Array.from(new Uint8Array(await preview.arrayBuffer()))).toEqual(Array.from(png));
+
+    const bad = await post(ctx.port, "/api/avatar/mode", { mode: "bogus" }, cookie);
+    expect(bad.status).toBe(400);
+    expect(ctx.avatarModeChanges).toEqual([]);
+
+    const changed = await post(ctx.port, "/api/avatar/mode", { mode: "ring" }, cookie);
+    expect(changed.status).toBe(200);
+    expect(changed.json).toEqual({ ok: true, mode: "ring" });
+    expect(ctx.avatarModeChanges).toEqual(["ring"]);
+    const updated = await request(ctx.port, "GET", "/api/state", { cookie });
+    expect(updated.json.avatar.mode).toBe("ring");
+    expect(updated.json.avatar.preview.mode).toBe("ring");
+    expect(updated.json.avatar.preview.version).toBe(2);
+  });
+
   it("очередь: добавление, перемещение, удаление, очистка", async () => {
     const add = await post(ctx.port, "/api/queue/add", { track: track("a"), mode: "normal" }, cookie);
     expect(add.status).toBe(200);
@@ -508,12 +580,16 @@ describe("админ-панель: API", () => {
     expect(pageHtml).toContain('id="vol-plus"');
     expect(pageHtml).toContain('id="vol-minus"');
     expect(pageHtml).toContain('id="np-thumb"');
+    expect(pageHtml).toContain('id="avatar-mode"');
+    expect(pageHtml).toContain('id="avatar-preview"');
     expect(pageHtml).not.toContain('type="range"');
     const js = await fetch(`http://127.0.0.1:${ctx.port}/app.js`);
     expect(js.status).toBe(200);
     const jsText = await js.text();
     expect(jsText).toContain("/api/thumb/");
     expect(jsText).toContain("thumbHtml");
+    expect(jsText).toContain("/api/avatar/mode");
+    expect(jsText).toContain("/api/avatar/preview");
     const css = await fetch(`http://127.0.0.1:${ctx.port}/app.css`);
     expect(css.status).toBe(200);
     const missing = await request(ctx.port, "GET", "/nope");
