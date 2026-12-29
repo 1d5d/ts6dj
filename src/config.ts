@@ -83,6 +83,8 @@ export interface Config {
   readonly adminTlsKey: string | undefined;
   /** Файл, в который дублируются логи (если задан) */
   readonly logFile: string | undefined;
+  /** Адрес сервиса vinyl-preview для аватарки-пластинки (если задан) */
+  readonly vinylPreviewUrl: string | undefined;
 }
 
 export function loadConfig(): Config {
@@ -117,5 +119,6 @@ export function loadConfig(): Config {
     adminTlsCert: process.env.ADMIN_TLS_CERT || undefined,
     adminTlsKey: process.env.ADMIN_TLS_KEY || undefined,
     logFile: process.env.LOG_FILE || undefined,
+    vinylPreviewUrl: process.env.VINYL_PREVIEW_URL || undefined,
   };
 }

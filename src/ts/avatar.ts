@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { ServerExtension } from "@honeybbq/teamspeak";
 import type { Client } from "@honeybbq/teamspeak/client";
 import { removeAvatar, uploadAvatar } from "@honeybbq/teamspeak/file/classic";
@@ -7,17 +8,114 @@ import { removeS3Avatar, uploadS3Avatar } from "@honeybbq/teamspeak/file/s3";
 export const AVATAR_MAX_BYTES = 200_000;
 const THUMB_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const THUMB_TIMEOUT_MS = 5_000;
+const VINYL_TIMEOUT_MS = 5_000;
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
 
 export type AvatarTransport = "s3" | "classic";
+export type AvatarSource = "thumbnail" | "vinyl";
+
+export interface AvatarOptions {
+  /** Адрес сервиса vinyl-preview; если задан, превью рендерится на пластинку. */
+  readonly vinylPreviewUrl?: string | undefined;
+}
 
 export interface AvatarApplyResult {
   readonly transport: AvatarTransport;
+  readonly source: AvatarSource;
   readonly md5: string;
   readonly bytes: number;
 }
 
 function supportsS3(client: Client): boolean {
   return client.serverCapabilities.extensions.includes(ServerExtension.S3);
+}
+
+function isPng(data: Uint8Array): boolean {
+  return (
+    data.byteLength >= PNG_SIGNATURE.length &&
+    PNG_SIGNATURE.every((byte, index) => data[index] === byte)
+  );
+}
+
+/** Сжимает слишком большой PNG до 256×256 через ffmpeg (альфа-канал сохраняется). */
+function shrinkPng(data: Uint8Array): Promise<Uint8Array | null> {
+  return new Promise((resolve) => {
+    const child = spawn(
+      "ffmpeg",
+      [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "image2pipe",
+        "-c:v",
+        "png",
+        "-i",
+        "pipe:0",
+        "-vf",
+        "scale=256:256:flags=lanczos",
+        "-frames:v",
+        "1",
+        "-f",
+        "image2pipe",
+        "-c:v",
+        "png",
+        "-compression_level",
+        "9",
+        "pipe:1",
+      ],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
+
+    const chunks: Buffer[] = [];
+    let stderr = "";
+    let total = 0;
+    let finished = false;
+
+    const finish = (result: Uint8Array | null): void => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      finish(null);
+    }, VINYL_TIMEOUT_MS);
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      total += chunk.byteLength;
+      if (total > AVATAR_MAX_BYTES * 4) {
+        child.kill("SIGKILL");
+        finish(null);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (stderr.length < 500) stderr += chunk.toString();
+    });
+    child.on("error", (error) => {
+      console.warn("[avatar] ffmpeg для сжатия PNG недоступен:", error.message);
+      finish(null);
+    });
+    child.on("close", (code) => {
+      if (code !== 0) {
+        if (!finished && stderr.trim().length > 0) {
+          console.warn("[avatar] ffmpeg не смог сжать PNG:", stderr.trim());
+        }
+        finish(null);
+        return;
+      }
+      const result = new Uint8Array(Buffer.concat(chunks));
+      finish(isPng(result) && result.byteLength > 0 && result.byteLength <= AVATAR_MAX_BYTES ? result : null);
+    });
+    child.stdin.on("error", () => {
+      // EPIPE, если ffmpeg завершился раньше; результат придёт через close.
+    });
+    child.stdin.end(Buffer.from(data));
+  });
 }
 
 async function fetchThumbnail(id: string): Promise<Uint8Array | null> {
@@ -44,14 +142,59 @@ async function fetchThumbnail(id: string): Promise<Uint8Array | null> {
   return null;
 }
 
-/** Ставит аватаром бота превью трека YouTube. Возвращает null, если превью не найдено. */
-export async function applyTrackAvatar(client: Client, trackId: string): Promise<AvatarApplyResult | null> {
-  const data = await fetchThumbnail(trackId);
-  if (data === null) return null;
+/** Отправляет превью в vinyl-preview и возвращает PNG с пластинкой (режим stretch). */
+async function renderVinyl(baseUrl: string, thumbnail: Uint8Array): Promise<Uint8Array | null> {
+  const url = `${baseUrl.replace(/\/+$/, "")}/api/vinyl?mode=stretch`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), VINYL_TIMEOUT_MS);
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "image/jpeg" },
+      body: thumbnail,
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      console.warn(`[avatar] vinyl-preview ответил ${response.status}, использую обычное превью`);
+      return null;
+    }
+    const contentType = (response.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+    if (contentType !== "image/png") {
+      console.warn(`[avatar] vinyl-preview вернул не PNG (${contentType || "без типа"}), использую обычное превью`);
+      return null;
+    }
+    const data = new Uint8Array(await response.arrayBuffer());
+    if (!isPng(data)) {
+      console.warn("[avatar] vinyl-preview вернул повреждённый PNG, использую обычное превью");
+      return null;
+    }
+    if (data.byteLength <= AVATAR_MAX_BYTES) return data;
+    const shrunk = await shrinkPng(data);
+    if (shrunk === null) {
+      console.warn(
+        `[avatar] PNG с пластинкой ${data.byteLength} Б не влез в лимит ${AVATAR_MAX_BYTES} Б, использую обычное превью`,
+      );
+    }
+    return shrunk;
+  } catch (error) {
+    console.warn(
+      "[avatar] vinyl-preview недоступен, использую обычное превью:",
+      error instanceof Error ? error.message : String(error),
+    );
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function uploadAvatarBytes(
+  client: Client,
+  data: Uint8Array,
+): Promise<{ transport: AvatarTransport; md5: string }> {
   if (supportsS3(client)) {
     try {
       const md5 = await uploadS3Avatar(client, data);
-      return { transport: "s3", md5, bytes: data.byteLength };
+      return { transport: "s3", md5 };
     } catch (error) {
       console.warn(
         "[avatar] S3-загрузка не удалась, пробую classic:",
@@ -60,7 +203,31 @@ export async function applyTrackAvatar(client: Client, trackId: string): Promise
     }
   }
   const md5 = await uploadAvatar(client, data);
-  return { transport: "classic", md5, bytes: data.byteLength };
+  return { transport: "classic", md5 };
+}
+
+/** Ставит аватаром бота превью трека YouTube (или пластинку с ним). Возвращает null, если превью не найдено. */
+export async function applyTrackAvatar(
+  client: Client,
+  trackId: string,
+  options: AvatarOptions = {},
+): Promise<AvatarApplyResult | null> {
+  const thumbnail = await fetchThumbnail(trackId);
+  if (thumbnail === null) return null;
+
+  let data = thumbnail;
+  let source: AvatarSource = "thumbnail";
+  const vinylUrl = options.vinylPreviewUrl;
+  if (vinylUrl !== undefined && vinylUrl.length > 0) {
+    const rendered = await renderVinyl(vinylUrl, thumbnail);
+    if (rendered !== null) {
+      data = rendered;
+      source = "vinyl";
+    }
+  }
+
+  const { transport, md5 } = await uploadAvatarBytes(client, data);
+  return { transport, source, md5, bytes: data.byteLength };
 }
 
 /** Удаляет аватар бота. */

@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Грампластинка — ваша картинка на виниле · PNG 320 × 320</title>
+  <meta name="description" content="Лёгкий сервис, который печатает любое изображение на виниловой пластинке. Загрузите файл или укажите прямую ссылку — получите PNG 320 × 320 с прозрачным фоном.">
+  <meta name="theme-color" content="#0d0c0e">
+  <meta property="og:title" content="Ваша картинка — на виниле">
+  <meta property="og:description" content="Загрузите изображение или вставьте прямую ссылку и получите готовый PNG 320 × 320.">
+  <meta property="og:type" content="website">
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Перейти к содержимому</a>
+
+  <div class="backdrop" aria-hidden="true">
+    <span class="backdrop__glow backdrop__glow--warm"></span>
+    <span class="backdrop__glow backdrop__glow--cool"></span>
+    <span class="backdrop__grain"></span>
+  </div>
+
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="Грампластинка — на главную">
+      <img class="brand__mark" src="/static/favicon.svg" width="38" height="38" alt="">
+      <span class="brand__text">
+        <span class="brand__name">Грампластинка</span>
+        <span class="brand__tagline">vinyl preview</span>
+      </span>
+    </a>
+    <div class="topbar__meta">
+      <span class="topbar__status"><span class="signal" aria-hidden="true"></span>онлайн-печать</span>
+      <span class="topbar__spec">PNG · 320 × 320</span>
+    </div>
+  </header>
+
+  <main class="layout" id="main">
+    <section class="intro" aria-labelledby="page-title">
+      <p class="eyebrow">
+        <span>Печать на виниле</span>
+        <span class="eyebrow__line" aria-hidden="true"></span>
+        <span>33⅓ об/мин</span>
+      </p>
+
+      <h1 class="headline" id="page-title"><span class="headline__line">Ваша картинка&nbsp;—</span><br><em>на виниле.</em></h1>
+
+      <p class="lede">
+        Загрузите файл или вставьте прямую ссылку. Мы впишем изображение в форму диска,
+        добавим бороздки, блик и отверстие — на выходе готовый PNG 320 × 320 с прозрачным фоном.
+      </p>
+
+      <div class="panel" id="panel">
+        <div class="tabs" role="tablist" aria-label="Способ загрузки изображения" data-active="file">
+          <button class="tab" id="tab-file" type="button" role="tab" aria-selected="true" aria-controls="panel-file" tabindex="0">Файл</button>
+          <button class="tab" id="tab-url" type="button" role="tab" aria-selected="false" aria-controls="panel-url" tabindex="-1">Ссылка</button>
+        </div>
+
+        <div class="mode-picker" id="mode-picker">
+          <div class="mode-picker__row">
+            <span class="mode-picker__label" id="mode-label">Как вписать</span>
+            <div class="mode-options" role="radiogroup" aria-labelledby="mode-label">
+              <label class="mode-chip">
+                <input class="visually-hidden" type="radio" name="mode" value="crop" checked>
+                <span class="mode-chip__text">Кадр</span>
+              </label>
+              <label class="mode-chip">
+                <input class="visually-hidden" type="radio" name="mode" value="contain">
+                <span class="mode-chip__text">Вся картинка</span>
+              </label>
+              <label class="mode-chip">
+                <input class="visually-hidden" type="radio" name="mode" value="ring">
+                <span class="mode-chip__text">По кругу</span>
+              </label>
+              <label class="mode-chip">
+                <input class="visually-hidden" type="radio" name="mode" value="stretch">
+                <span class="mode-chip__text">Растянуть</span>
+              </label>
+            </div>
+          </div>
+          <p class="mode-hint" id="mode-hint">Центральный квадрат: края широкой картинки обрезаются.</p>
+        </div>
+
+        <form class="upload-form" id="panel-file" role="tabpanel" aria-labelledby="tab-file" novalidate>
+          <div class="dropzone" id="dropzone" role="button" tabindex="0" aria-label="Выбрать изображение или перетащить файл сюда">
+            <input class="visually-hidden" type="file" id="file-input" accept="image/*" tabindex="-1" aria-hidden="true">
+            <span class="dropzone__icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5"/>
+                <path d="M4 15.5v2.2A2.3 2.3 0 0 0 6.3 20h11.4a2.3 2.3 0 0 0 2.3-2.3v-2.2"/>
+              </svg>
+            </span>
+            <span class="dropzone__title">Перетащите изображение сюда</span>
+            <span class="dropzone__text">или <span class="dropzone__link">выберите файл</span> · можно вставить из буфера <kbd>Ctrl</kbd><span aria-hidden="true">+</span><kbd>V</kbd></span>
+          </div>
+          <p class="hint">JPG, PNG, WebP, GIF, BMP, TIFF · до <span data-max-mb>25</span> МБ · размер и пропорции не важны</p>
+        </form>
+
+        <form class="url-form" id="panel-url" role="tabpanel" aria-labelledby="tab-url" hidden novalidate>
+          <label class="field-label" for="url-input">Прямая ссылка на изображение</label>
+          <div class="url-row">
+            <div class="url-field">
+              <svg class="url-field__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M10.2 13.8a4.2 4.2 0 0 0 5.9 0l3-3a4.2 4.2 0 0 0-5.9-5.9l-1.1 1.1"/>
+                <path d="M13.8 10.2a4.2 4.2 0 0 0-5.9 0l-3 3a4.2 4.2 0 0 0 5.9 5.9l1.1-1.1"/>
+              </svg>
+              <input id="url-input" name="url" type="url" inputmode="url" autocomplete="url" spellcheck="false" placeholder="https://example.com/cover.jpg" required>
+            </div>
+            <button class="btn btn--ink" id="url-submit" type="submit">
+              <span class="btn__label">Напечатать</span>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5 12h14m-6-6 6 6-6 6"/>
+              </svg>
+            </button>
+          </div>
+          <p class="hint">Нужна ссылка прямо на файл. Локальные и служебные адреса заблокированы.</p>
+        </form>
+
+        <div class="alert" id="alert" role="alert" hidden>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 8.5v5"/>
+            <path d="M12 16.8v.2"/>
+            <path d="M10.3 3.9 2.7 17.1A2 2 0 0 0 4.4 20h15.2a2 2 0 0 0 1.7-2.9L13.7 3.9a2 2 0 0 0-3.4 0Z"/>
+          </svg>
+          <p id="alert-text"></p>
+        </div>
+
+        <div class="panel__footer">
+          <span>Нет картинки под рукой?</span>
+          <button class="link-btn" type="button" id="demo-btn">
+            Попробовать пример
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M5 12h14m-6-6 6 6-6 6"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <ul class="facts" aria-label="Параметры результата">
+        <li class="facts__item">
+          <span class="facts__value">320 × 320</span>
+          <span class="facts__label">пикселей</span>
+        </li>
+        <li class="facts__item">
+          <span class="facts__value">PNG</span>
+          <span class="facts__label">прозрачный фон</span>
+        </li>
+        <li class="facts__item">
+          <span class="facts__value">Любой</span>
+          <span class="facts__label">размер исходника</span>
+        </li>
+      </ul>
+    </section>
+
+    <section class="stage" aria-labelledby="stage-title">
+      <div class="stage__card" id="stage-card" aria-busy="false">
+        <div class="stage__top">
+          <h2 class="stage__title" id="stage-title"><span class="stage__dot" aria-hidden="true"></span>Предпросмотр</h2>
+          <span class="stage__stamp">Side A · 33⅓ RPM</span>
+        </div>
+
+        <div class="stage__viewport">
+          <span class="stage__orbit" aria-hidden="true"></span>
+          <span class="stage__halo" aria-hidden="true"></span>
+          <div class="record" id="record">
+            <img id="preview" src="/static/sample-vinyl.png" width="320" height="320" alt="Пример изображения, напечатанного на виниловой пластинке" draggable="false">
+            <div class="record__loader" aria-hidden="true">
+              <span class="spinner"></span>
+              <span class="record__loader-text">Печатаем на виниле…</span>
+            </div>
+          </div>
+          <span class="stage__chip" id="preview-chip">Пример</span>
+        </div>
+
+        <div class="stage__bottom">
+          <div class="result">
+            <span class="result__name" id="result-name">vinyl-320x320.png</span>
+            <span class="result__meta" id="result-meta">Пример · 320 × 320 px · прозрачный фон</span>
+          </div>
+          <button class="btn btn--gold" id="download-btn" type="button" disabled>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 4v11m0 0 4.2-4.2M12 15l-4.2-4.2"/>
+              <path d="M4.5 17v1.2A1.8 1.8 0 0 0 6.3 20h11.4a1.8 1.8 0 0 0 1.8-1.8V17"/>
+            </svg>
+            <span class="btn__label">Скачать PNG</span>
+          </button>
+        </div>
+        <p class="visually-hidden" id="status" role="status" aria-live="polite"></p>
+      </div>
+
+      <p class="privacy">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="5" y="10.5" width="14" height="9.5" rx="2.2"/>
+          <path d="M8.2 10.5V8a3.8 3.8 0 0 1 7.6 0v2.5"/>
+        </svg>
+        Изображения обрабатываются в памяти и не сохраняются на сервере.
+      </p>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>Грампластинка · vinyl preview</span>
+    <span class="footer__dot" aria-hidden="true"></span>
+    <span>Лёгкий сервис на Python + Pillow</span>
+  </footer>
+</body>
+</html>

@@ -10,7 +10,10 @@ services:
       - ALL
     env_file: .env
     depends_on:
-      - bgutil-provider
+      bgutil-provider:
+        condition: service_started
+      vinyl-preview:
+        condition: service_started
     ports:
       # Админ-панель. По умолчанию доступна только на localhost хоста; чтобы
       # открыть наружу, задайте в .env ADMIN_PUBLISH=0.0.0.0:8080 (обязательно
@@ -35,6 +38,22 @@ services:
       # доступ снаружи управляется ADMIN_PUBLISH выше.
       - ADMIN_BIND=0.0.0.0
       - LOG_FILE=${LOG_FILE:-/app/data/bot.log}
+      # Генератор аватарки-пластинки (внутренняя сеть Docker, порт наружу не открыт)
+      - VINYL_PREVIEW_URL=${VINYL_PREVIEW_URL:-http://vinyl-preview:8000}
+
+  # Рендер превью трека на виниловой пластинке (режим stretch) для аватарки бота.
+  vinyl-preview:
+    build: ./services/vinyl-preview
+    image: vinyl-preview:latest
+    container_name: ts6dj-vinyl-preview
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
 
   # Генератор PO Token (Proof of Origin) для YouTube/BotGuard.
   # С токенами yt-dlp не запускает JS-решатель на каждый трек: холодный старт ~2-3 с вместо ~9 с.

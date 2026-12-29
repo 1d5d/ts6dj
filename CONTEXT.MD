@@ -44,6 +44,7 @@ src/
 ├── controller.ts        # очередь + проигрыватель + предзагрузка + радио
 ├── ts/
 │   ├── connection.ts    # identity, подключение, reconnect, anti-flood
+│   ├── avatar.ts        # аватар бота: превью трека / пластинка vinyl-preview
 │   └── chat.ts          # парсер команд, ответы в чат/личку
 ├── audio/
 │   ├── ytdlp.ts         # пул конфигураций YouTube, воркеры, breaker, кэш
@@ -61,9 +62,10 @@ src/
 │   └── ui.ts            # фронтенд одним inline-HTML/CSS/JS (vanilla, RU)
 └── i18n/ru.ts           # все тексты ответов
 ytdlp_worker.py          # тёплый Python-воркер: yt_dlp.main() in-process (JSON-lines)
+services/vinyl-preview/  # sidecar-рендер превью на виниловой пластинке (Python/Pillow)
 tests/                   # vitest: unit + интеграция с ffmpeg
 Dockerfile               # multi-stage сборка, non-root пользователь bot
-docker-compose.yml       # ts6dj + bgutil-provider, volumes, security_opt/cap_drop
+docker-compose.yml       # ts6dj + bgutil-provider + vinyl-preview, volumes, security_opt/cap_drop
 deploy.sh                # локальные проверки + rsync + docker compose на сервере
 .env.example             # шаблон конфигурации
 ```
@@ -211,6 +213,8 @@ n-challenge с ~3–4 с до ~0.5 с на слабом CPU. Кэш лежит �
 - данные и сеть: `DATA_DIR`, `CACHE_DIR`, `CACHE_MAX_MB`, `YTDLP_WORKERS`,
   `YT_DLP_COOKIES`, `YT_DLP_POT_BASE_URL`;
 - радио: `RADIO_ENABLED`, `RADIO_TRACKS`, `RADIO_HISTORY`;
+- аватарка-пластинка: `VINYL_PREVIEW_URL` (в compose задаётся автоматически,
+  `http://vinyl-preview:8000`; пусто — обычное превью трека);
 - админ-панель: `ADMIN_USER`, `ADMIN_PASSWORD` (оба обязательны для включения),
   `ADMIN_BIND` (`127.0.0.1`), `ADMIN_PORT` (`8080`), `ADMIN_PUBLISH`
   (`127.0.0.1:8080`, только compose), `ADMIN_TLS_CERT`/`ADMIN_TLS_KEY`
@@ -222,7 +226,7 @@ n-challenge с ~3–4 с до ~0.5 с на слабом CPU. Кэш лежит �
 ```bash
 npm ci
 npm run typecheck
-npm test            # 95 тестов: парсинг, очередь, кэш, чат, контроллер, ffmpeg, админ-панель
+npm test            # 103 теста: парсинг, очередь, кэш, чат, контроллер, ffmpeg, админ-панель, аватар
 npm run build
 npm run dev         # tsx + .env
 ```

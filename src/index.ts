@@ -92,14 +92,14 @@ async function main(): Promise<void> {
       console.log(`[avatar] Аватар очищен (${transport})`);
       return;
     }
-    const result = await applyTrackAvatar(c, id);
+    const result = await applyTrackAvatar(c, id, { vinylPreviewUrl: config.vinylPreviewUrl });
     if (result === null) {
       const transport = await clearBotAvatar(c);
       console.warn(`[avatar] Превью для ${id} не найдено — аватар очищен (${transport})`);
       return;
     }
     console.log(
-      `[avatar] Аватар: ${id} · ${result.transport} · ${result.bytes} Б · md5 ${result.md5.slice(0, 8)}`,
+      `[avatar] Аватар: ${id} · ${result.source} · ${result.transport} · ${result.bytes} Б · md5 ${result.md5.slice(0, 8)}`,
     );
   };
 

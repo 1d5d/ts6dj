@@ -31,7 +31,10 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
+
+const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
 
 describe("аватар из превью трека", () => {
   it("использует S3, если сервер объявляет расширение s3", async () => {
@@ -41,7 +44,12 @@ describe("аватар из превью трека", () => {
     const client = fakeClient(["s3"]);
 
     const result = await applyTrackAvatar(client, "abcdefghijk");
-    expect(result).toEqual({ transport: "s3", md5: "deadbeef", bytes: 3 });
+    expect(result).toEqual({
+      transport: "s3",
+      source: "thumbnail",
+      md5: "deadbeef",
+      bytes: 3,
+    });
     expect(fetchMock).toHaveBeenCalledWith(
       "https://i.ytimg.com/vi/abcdefghijk/mqdefault.jpg",
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
@@ -55,12 +63,22 @@ describe("аватар из превью трека", () => {
     mocks.uploadAvatar.mockResolvedValue("classic-md5");
 
     const classic = await applyTrackAvatar(fakeClient([]), "abcdefghijk");
-    expect(classic).toEqual({ transport: "classic", md5: "classic-md5", bytes: 1 });
+    expect(classic).toEqual({
+      transport: "classic",
+      source: "thumbnail",
+      md5: "classic-md5",
+      bytes: 1,
+    });
 
     mocks.uploadS3Avatar.mockRejectedValueOnce(new Error("s3 недоступен"));
     mocks.uploadAvatar.mockResolvedValue("fallback-md5");
     const fallback = await applyTrackAvatar(fakeClient(["s3"]), "abcdefghij2");
-    expect(fallback).toEqual({ transport: "classic", md5: "fallback-md5", bytes: 1 });
+    expect(fallback).toEqual({
+      transport: "classic",
+      source: "thumbnail",
+      md5: "fallback-md5",
+      bytes: 1,
+    });
   });
 
   it("переходит на hqdefault, если mqdefault недоступен, и отклоняет плохой id", async () => {
@@ -96,6 +114,69 @@ describe("аватар из превью трека", () => {
     expect(await applyTrackAvatar(fakeClient([]), "abcdefghij4")).toBeNull();
     expect(mocks.uploadAvatar).not.toHaveBeenCalled();
     expect(mocks.uploadS3Avatar).not.toHaveBeenCalled();
+  });
+
+  it("рендерит пластинку через vinyl-preview в режиме stretch", async () => {
+    const thumb = new Uint8Array([10, 20, 30]);
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.startsWith("https://i.ytimg.com/")) return imageResponse(thumb);
+      return new Response(pngBytes, { status: 200, headers: { "Content-Type": "image/png" } });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    mocks.uploadAvatar.mockResolvedValue("vinyl-md5");
+
+    const result = await applyTrackAvatar(fakeClient([]), "abcdefghij5", {
+      vinylPreviewUrl: "http://vinyl-preview:8000/",
+    });
+    expect(result).toEqual({
+      transport: "classic",
+      source: "vinyl",
+      md5: "vinyl-md5",
+      bytes: pngBytes.byteLength,
+    });
+
+    const vinylCall = fetchMock.mock.calls.find(([url]) => String(url).includes("/api/vinyl"));
+    expect(vinylCall?.[0]).toBe("http://vinyl-preview:8000/api/vinyl?mode=stretch");
+    expect(vinylCall?.[1]).toMatchObject({
+      method: "POST",
+      headers: { "Content-Type": "image/jpeg" },
+      body: thumb,
+    });
+    expect(mocks.uploadAvatar).toHaveBeenCalledWith(expect.anything(), pngBytes);
+  });
+
+  it("откатывается на обычное превью при ошибке vinyl-preview", async () => {
+    const thumb = new Uint8Array([4, 5]);
+    let vinylResponse: () => Response = () => new Response("busy", { status: 503 });
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.startsWith("https://i.ytimg.com/")) return imageResponse(thumb);
+      return vinylResponse();
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    mocks.uploadAvatar.mockResolvedValue("plain-md5");
+
+    const down = await applyTrackAvatar(fakeClient([]), "abcdefghij6", {
+      vinylPreviewUrl: "http://vinyl-preview:8000",
+    });
+    expect(down).toEqual({
+      transport: "classic",
+      source: "thumbnail",
+      md5: "plain-md5",
+      bytes: 2,
+    });
+    expect(mocks.uploadAvatar).toHaveBeenLastCalledWith(expect.anything(), thumb);
+    expect(warn).toHaveBeenCalled();
+
+    vinylResponse = () =>
+      new Response("not a png", { status: 200, headers: { "Content-Type": "image/png" } });
+    const broken = await applyTrackAvatar(fakeClient([]), "abcdefghij7", {
+      vinylPreviewUrl: "http://vinyl-preview:8000",
+    });
+    expect(broken?.source).toBe("thumbnail");
+    expect(mocks.uploadAvatar).toHaveBeenLastCalledWith(expect.anything(), thumb);
   });
 
   it("очищает аватар подходящим транспортом", async () => {
