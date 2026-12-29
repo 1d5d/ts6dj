@@ -7,6 +7,8 @@
 #
 # Использование:
 #   ./deploy.sh deploy    — проверить код локально, синхронизировать, пересобрать образ, перезапустить
+#   ./deploy.sh deploy --env — то же + обновить .env на сервере (локальный .env → remote, с бэкапом)
+#   ./deploy.sh env       — только обновить .env на сервере (с бэкапом) и применить конфигурацию
 #   ./deploy.sh logs      — логи бота (docker logs -f)
 #   ./deploy.sh restart   — перезапустить контейнер
 #   ./deploy.sh status    — статус контейнера и последние строки лога
@@ -19,6 +21,7 @@ cd "$(dirname "$0")"
 HOST="${TS6DJ_REMOTE_HOST:-$(cat .remote-host 2>/dev/null || true)}"
 REMOTE_DIR="${TS6DJ_REMOTE_DIR:-/root/ts6dj}"
 CONTAINER="${TS6DJ_CONTAINER:-ts6dj}"
+ENV_FILE="${TS6DJ_ENV_FILE:-.env}"
 
 if [ -z "${HOST}" ]; then
   echo "Не задан адрес сервера. TS6DJ_REMOTE_HOST=user@host ./deploy.sh ... или запишите его в .remote-host" >&2
@@ -42,17 +45,48 @@ sync_code() {
   rsync -az --delete "${RSYNC_EXCLUDES[@]}" ./ "$HOST:$REMOTE_DIR/"
 }
 
+# Копирует локальный .env на сервер. Старый удалённый .env сохраняется рядом
+# как .env.bak.<timestamp> (хранятся 5 последних копий). Локальный .env
+# становится источником истины для сервера.
+sync_env() {
+  if [ ! -f "${ENV_FILE}" ]; then
+    echo "Локальный ${ENV_FILE} не найден — обновлять нечего" >&2
+    exit 1
+  fi
+  echo "==> Обновление .env на сервере (с резервной копией)"
+  remote "cd $REMOTE_DIR && if [ -f .env ]; then cp -p .env .env.bak.\$(date +%Y%m%d-%H%M%S); fi && ls -1t .env.bak.* 2>/dev/null | tail -n +6 | xargs -r rm -f --"
+  rsync -az --no-owner --no-group --chmod=F600 "${ENV_FILE}" "$HOST:$REMOTE_DIR/.env"
+}
+
 case "${1:-deploy}" in
   deploy)
+    SYNC_ENV=0
+    for arg in "${@:2}"; do
+      case "${arg}" in
+        --env|-e) SYNC_ENV=1 ;;
+        *) echo "Неизвестный аргумент deploy: ${arg}" >&2; exit 1 ;;
+      esac
+    done
     echo "==> Локальная проверка (typecheck + тесты)"
     npm run --silent typecheck
     npm test --silent
     echo "==> Синхронизация кода → $HOST:$REMOTE_DIR"
     sync_code
+    if [ "${SYNC_ENV}" = 1 ]; then
+      sync_env
+    fi
     echo "==> Сборка образа и запуск"
     remote "cd $REMOTE_DIR && docker compose up -d --build 2>&1 | tail -5"
     echo "==> Статус через 8 секунд"
     sleep 8
+    remote "docker ps --filter name=$CONTAINER --format '{{.Status}}' && docker logs $CONTAINER --since 1m 2>&1 | tail -8"
+    ;;
+  env)
+    sync_env
+    echo "==> Применение конфигурации"
+    remote "cd $REMOTE_DIR && docker compose up -d 2>&1 | tail -5"
+    echo "==> Статус через 4 секунды"
+    sleep 4
     remote "docker ps --filter name=$CONTAINER --format '{{.Status}}' && docker logs $CONTAINER --since 1m 2>&1 | tail -8"
     ;;
   logs)
