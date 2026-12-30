@@ -23,7 +23,12 @@ services:
         max-size: "10m"
         max-file: "3"
     healthcheck:
-      test: ["CMD", "node", "-e", "const fs=require('fs'); const pid=fs.readFileSync('/app/data/ts-ready','utf8'); process.kill(Number(pid),0); if (Date.now()-fs.statSync('/app/data/ts-ready').mtimeMs>30000) process.exit(1)"]
+      test:
+        - CMD-SHELL
+        - >-
+          IFS= read -r pid < /app/data/ts-ready || [ -n "$$pid" ];
+          kill -0 "$$pid" &&
+          [ $$(( $$(date +%s) - $$(stat -c %Y /app/data/ts-ready) )) -lt 30 ]
       interval: 10s
       timeout: 5s
       start_period: 15s
@@ -86,7 +91,8 @@ services:
     tmpfs:
       - /tmp
     mem_limit: 512m
-    cpus: 0.5
+    cpus: 0.25
+    cpu_shares: 256
     pids_limit: 128
     ulimits:
       nofile:

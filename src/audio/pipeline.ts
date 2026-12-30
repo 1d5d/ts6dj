@@ -3,6 +3,13 @@ import { FRAME_BYTES, FRAME_MS, MusicOpusEncoder, scalePcmVolume } from "./encod
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
+/**
+ * Максимальное отставание от расписания, которое догоняем обычным темпом.
+ * После более длинной задержки (например, сильного CPU-столла) переякориваем
+ * расписание, чтобы не отправлять пачку кадров залпом.
+ */
+const MAX_CATCHUP_MS = 100;
+
 export interface PipelineOptions {
   /** Прямая ссылка на аудиопоток (из yt-dlp). */
   readonly streamUrl: string;
@@ -54,6 +61,7 @@ export class AudioPipeline {
     if (this.running) throw new Error("Конвейер уже запущен");
     this.running = true;
     this.stopped = false;
+    this.nextDeadline = 0;
 
     const firstFrameSent = new Promise<void>((resolve, reject) => {
       this.firstFrameResolve = resolve;
@@ -111,8 +119,7 @@ export class AudioPipeline {
       for await (const chunk of ffmpeg.stdout) {
         buffer = Buffer.concat([buffer, chunk as Buffer]);
         while (buffer.length >= FRAME_BYTES) {
-          while (this.pauseGate) await this.pauseGate;
-          if (this.stopped) return;
+          if (!(await this.waitForFrameSlot())) return;
           const frame = buffer.subarray(0, FRAME_BYTES);
           buffer = buffer.subarray(FRAME_BYTES);
           scalePcmVolume(frame, this.volumePercent);
@@ -120,8 +127,9 @@ export class AudioPipeline {
           this.firstFrameResolve?.();
           this.firstFrameResolve = null;
           this.firstFrameReject = null;
-          this.nextDeadline = Math.max(performance.now(), this.nextDeadline) + FRAME_MS;
-          await sleep(this.nextDeadline - performance.now());
+          // Держим абсолютное расписание: небольшие задержки таймера
+          // компенсируются следующим кадром, а не накапливаются.
+          this.nextDeadline += FRAME_MS;
         }
       }
       const error = await closed;
@@ -141,6 +149,22 @@ export class AudioPipeline {
       this.firstFrameResolve = null;
       this.firstFrameReject = null;
     }
+  }
+
+  /** Ждёт слот по абсолютному расписанию и снимает паузу; false — остановлен. */
+  private async waitForFrameSlot(): Promise<boolean> {
+    while (this.pauseGate) await this.pauseGate;
+    if (this.stopped) return false;
+    if (this.nextDeadline === 0) this.nextDeadline = performance.now();
+    const delay = this.nextDeadline - performance.now();
+    if (delay > 0) {
+      await sleep(delay);
+      while (this.pauseGate) await this.pauseGate;
+      if (this.stopped) return false;
+    }
+    const now = performance.now();
+    if (now - this.nextDeadline > MAX_CATCHUP_MS) this.nextDeadline = now;
+    return true;
   }
 
   pause(): void {

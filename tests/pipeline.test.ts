@@ -88,4 +88,30 @@ describe("AudioPipeline (интеграция с ffmpeg)", () => {
       pipeline.stop();
     }
   }, 12_000);
+
+  it("держит средний темп 20 мс на кадр без накопления задержки", async () => {
+    const src = makeWavSource();
+    const times: number[] = [];
+    let finish!: () => void;
+    const finished = new Promise<void>((resolve) => { finish = resolve; });
+    const pipeline = new AudioPipeline({
+      streamUrl: src,
+      volume: 80,
+      sendFrame: (frame) => {
+        if (frame.length > 0) times.push(performance.now());
+      },
+      onEnd: () => finish(),
+      onError: () => {},
+    });
+    try {
+      await pipeline.start();
+      await finished;
+      expect(times.length).toBe(150);
+      const avgInterval = (times[times.length - 1]! - times[0]!) / (times.length - 1);
+      expect(avgInterval).toBeGreaterThan(19.5);
+      expect(avgInterval).toBeLessThan(20.18);
+    } finally {
+      pipeline.stop();
+    }
+  }, 12_000);
 });
