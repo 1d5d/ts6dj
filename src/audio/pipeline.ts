@@ -32,6 +32,9 @@ export class AudioPipeline {
   /** true, когда остановлен руками (stop) — чтобы не путать с естественным концом. */
   private stopped = false;
   private running = false;
+  private pauseGate: Promise<void> | null = null;
+  private releasePause: (() => void) | null = null;
+  private nextDeadline = 0;
 
   constructor(options: PipelineOptions) {
     this.options = options;
@@ -87,102 +90,77 @@ export class AudioPipeline {
       if (text.length > 0) console.error(`[ffmpeg] ${text}`);
     });
 
-    const closed = new Promise<"end" | "error">((resolve) => {
-      ffmpeg.on("error", (err) => {
-        this.fail(new Error(`ffmpeg: ${err.message}`));
-        resolve("error");
-      });
-      ffmpeg.on("close", () => resolve("end"));
+    const closed = new Promise<Error | null>((resolve) => {
+      ffmpeg.once("error", resolve);
+      ffmpeg.once("close", (code, signal) =>
+        resolve(code === 0 ? null : new Error(`ffmpeg завершился: ${signal ?? code}`)),
+      );
     });
 
-    // Читаем stdout и шлём кадры; по завершении ffmpeg сообщаем о конце/ошибке.
     void this.pump(ffmpeg, closed);
-
     await firstFrameSent;
   }
 
   private firstFrameResolve: (() => void) | null = null;
   private firstFrameReject: ((error: Error) => void) | null = null;
 
-  private fail(error: Error): void {
-    this.firstFrameReject?.(error);
-    this.firstFrameResolve = null;
-    this.firstFrameReject = null;
-    this.options.onError(error);
-  }
-
-  /** Читает PCM из ffmpeg и отправляет кадры в реальном времени. */
-  private async pump(ffmpeg: NonNullable<typeof this.ffmpeg>, closed: Promise<"end" | "error">): Promise<void> {
-    const stdout = ffmpeg.stdout;
-    if (stdout === null) {
-      this.fail(new Error("ffmpeg без stdout"));
-      return;
-    }
-    let buffer = Buffer.alloc(0);
-    let nextDeadline = performance.now();
-    let sawData = false;
-
-    const reader = (async () => {
-      try {
-        for await (const chunk of stdout) {
+  private async pump(ffmpeg: NonNullable<typeof this.ffmpeg>, closed: Promise<Error | null>): Promise<void> {
+    try {
+      if (!ffmpeg.stdout) throw new Error("ffmpeg без stdout");
+      let buffer = Buffer.alloc(0);
+      for await (const chunk of ffmpeg.stdout) {
+        buffer = Buffer.concat([buffer, chunk as Buffer]);
+        while (buffer.length >= FRAME_BYTES) {
+          while (this.pauseGate) await this.pauseGate;
           if (this.stopped) return;
-          buffer = Buffer.concat([buffer, chunk as Buffer]);
-          while (buffer.length >= FRAME_BYTES) {
-            const frame = buffer.subarray(0, FRAME_BYTES);
-            buffer = buffer.subarray(FRAME_BYTES);
-
-            if (!sawData) {
-              sawData = true;
-              this.firstFrameResolve?.();
-              this.firstFrameResolve = null;
-              this.firstFrameReject = null;
-            }
-
-            scalePcmVolume(frame, this.volumePercent);
-            this.options.sendFrame(this.encoder.encode(frame));
-
-            // Темп реального времени: кадр каждые FRAME_MS.
-            const now = performance.now();
-            nextDeadline += FRAME_MS;
-            if (nextDeadline <= now + 1) {
-              nextDeadline = now; // отстали — сбрасываем расписание
-            } else if (this.stopped) {
-              return;
-            } else {
-              await sleep(nextDeadline - now);
-            }
-          }
+          const frame = buffer.subarray(0, FRAME_BYTES);
+          buffer = buffer.subarray(FRAME_BYTES);
+          scalePcmVolume(frame, this.volumePercent);
+          this.options.sendFrame(this.encoder.encode(frame));
+          this.firstFrameResolve?.();
+          this.firstFrameResolve = null;
+          this.firstFrameReject = null;
+          this.nextDeadline = Math.max(performance.now(), this.nextDeadline) + FRAME_MS;
+          await sleep(this.nextDeadline - performance.now());
         }
-      } catch {
-        // stdout.destroy() в stop() рвёт поток (ERR_STREAM_PREMATURE_CLOSE и др.) —
-        // это штатное завершение остановки, а не ошибка воспроизведения.
       }
-    })();
-
-    const result = await Promise.race([closed, reader.then(() => "end" as const)]);
-    this.running = false;
-    if (this.stopped) return;
-    if (result === "error") return;
-    if (!sawData) {
-      this.fail(new Error("Поток закончился, не начавшись"));
-      return;
+      const error = await closed;
+      if (this.stopped) return;
+      if (error) throw error;
+      if (this.firstFrameResolve) throw new Error("Поток закончился, не начавшись");
+      this.options.sendFrame(new Uint8Array(0));
+      this.options.onEnd();
+    } catch (error) {
+      if (this.stopped) return;
+      ffmpeg.kill("SIGKILL");
+      const reason = error instanceof Error ? error : new Error(String(error));
+      if (this.firstFrameReject) this.firstFrameReject(reason);
+      else this.options.onError(reason);
+    } finally {
+      this.running = false;
+      this.firstFrameResolve = null;
+      this.firstFrameReject = null;
     }
-    this.options.sendFrame(new Uint8Array(0)); // конец речи
-    this.options.onEnd();
   }
 
   pause(): void {
-    this.ffmpeg?.stdout?.pause();
+    if (!this.pauseGate) {
+      this.pauseGate = new Promise<void>((resolve) => { this.releasePause = resolve; });
+    }
   }
 
   resume(): void {
-    this.ffmpeg?.stdout?.resume();
+    this.nextDeadline = performance.now();
+    this.pauseGate = null;
+    this.releasePause?.();
+    this.releasePause = null;
   }
 
   /** Останавливает конвейер без уведомлений (end/onError не сработают). */
   stop(): void {
     if (this.stopped) return;
     this.stopped = true;
+    this.resume();
     this.running = false;
     const ffmpeg = this.ffmpeg;
     this.ffmpeg = null;

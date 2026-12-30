@@ -64,22 +64,28 @@ describe("AudioPipeline (интеграция с ffmpeg)", () => {
   it("естественный конец: onEnd срабатывает, кадры шли", async () => {
     const src = makeWavSource();
     let frames = 0;
-    let ended = false;
+    let framesAtEnd = 0;
+    let finish!: () => void;
+    const finished = new Promise<void>((resolve) => { finish = resolve; });
     const pipeline = new AudioPipeline({
       streamUrl: src,
       volume: 80,
-      sendFrame: () => {
-        frames++;
-      },
-      onEnd: () => {
-        ended = true;
-      },
+      sendFrame: (frame) => { if (frame.length) frames++; },
+      onEnd: () => { framesAtEnd = frames; finish(); },
       onError: () => {},
     });
-    await pipeline.start();
-    await new Promise((r) => setTimeout(r, 3500));
-    pipeline.stop();
-    expect(frames).toBeGreaterThan(10);
-    expect(ended).toBe(true);
-  }, 10_000);
+    try {
+      await pipeline.start();
+      pipeline.pause();
+      const pausedFrames = frames;
+      await new Promise((resolve) => setTimeout(resolve, 3100));
+      expect(frames).toBe(pausedFrames);
+      pipeline.resume();
+      await finished;
+      expect(framesAtEnd).toBe(150);
+      expect(frames).toBe(150);
+    } finally {
+      pipeline.stop();
+    }
+  }, 12_000);
 });
