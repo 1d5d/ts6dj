@@ -8,3 +8,11 @@ cookies.txt
 *.log
 AGENTS.md
 plans
+
+.env.*
+!.env.example
+certs/
+*.pem
+*.key
+*.log.*
+cookies*.txt

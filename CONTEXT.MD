@@ -172,7 +172,7 @@ n-challenge с ~3–4 с до ~0.5 с на слабом CPU. Кэш лежит �
 - Docker и bind: внутри контейнера `ADMIN_BIND=0.0.0.0`, наружный доступ — только
   через localhost-проброс `ADMIN_PUBLISH` или Caddy (профиль `caddy`: TLS,
   `Caddyfile`, публикация только 80/443, внутренняя сеть `proxy` с подсетью
-  172.30.0.0/24). Вне Docker действует `ADMIN_BIND` (по умолчанию `127.0.0.1`).
+  172.30.0.254). Вне Docker действует `ADMIN_BIND` (по умолчанию `127.0.0.1`).
   При proxy-режиме задаются `ADMIN_BEHIND_PROXY=1`, `ADMIN_TRUSTED_PROXIES`,
   `ADMIN_PUBLIC_ORIGIN=https://...`.
 - Логи: `LogCapture` перехватывает `console.log/info/debug/warn/error` при старте
@@ -304,7 +304,7 @@ n-challenge с ~3–4 с до ~0.5 с на слабом CPU. Кэш лежит �
 ```bash
 npm ci
 npm run typecheck
-npm test            # 123 теста: парсинг, очередь, кэш, чат, контроллер, ffmpeg, админ-панель, аватар
+npm test            # Vitest: парсинг, очередь, кэш, чат, контроллер, ffmpeg, админ-панель, аватар
 npm run build
 npm run dev         # tsx + .env
 ```

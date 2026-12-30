@@ -23,8 +23,8 @@ services:
         max-size: "10m"
         max-file: "3"
     healthcheck:
-      test: ["CMD", "node", "-e", "if (!process.env.ADMIN_USER || !process.env.ADMIN_PASSWORD) process.exit(0); fetch('http://127.0.0.1:' + (process.env.ADMIN_PORT || '8080') + '/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
-      interval: 30s
+      test: ["CMD", "node", "-e", "const fs=require('fs'); const pid=fs.readFileSync('/app/data/ts-ready','utf8'); process.kill(Number(pid),0); if (Date.now()-fs.statSync('/app/data/ts-ready').mtimeMs>30000) process.exit(1)"]
+      interval: 10s
       timeout: 5s
       start_period: 15s
       retries: 3
@@ -57,9 +57,9 @@ services:
       # Внутри контейнера панель слушает 0.0.0.0 (иначе проброс порта и Caddy не работают);
       # порт публикуется только на localhost хоста через ADMIN_PUBLISH, а наружу — только Caddy.
       - ADMIN_BIND=0.0.0.0
-      - ADMIN_ALLOW_INSECURE=${ADMIN_ALLOW_INSECURE:-1}
+      - ADMIN_ALLOW_INSECURE=${ADMIN_ALLOW_INSECURE:-0}
       - ADMIN_BEHIND_PROXY=${ADMIN_BEHIND_PROXY:-0}
-      - ADMIN_TRUSTED_PROXIES=${ADMIN_TRUSTED_PROXIES:-172.30.0.0/24}
+      - ADMIN_TRUSTED_PROXIES=${ADMIN_TRUSTED_PROXIES:-172.30.0.254}
       - ADMIN_PUBLIC_ORIGIN=${ADMIN_PUBLIC_ORIGIN:-}
       - ADMIN_ALLOW_RESTART=${ADMIN_ALLOW_RESTART:-1}
       - LOG_FILE=${LOG_FILE:-/app/data/bot.log}
@@ -85,7 +85,7 @@ services:
     read_only: true
     tmpfs:
       - /tmp
-    mem_limit: 256m
+    mem_limit: 512m
     cpus: 0.5
     pids_limit: 128
     ulimits:
@@ -98,8 +98,8 @@ services:
         max-file: "3"
     environment:
       - VINYL_MAX_PIXELS=${VINYL_MAX_PIXELS:-16000000}
-      - VINYL_MAX_CONCURRENCY=${VINYL_MAX_CONCURRENCY:-2}
-      - VINYL_MAX_CONNECTIONS=${VINYL_MAX_CONNECTIONS:-16}
+      - VINYL_MAX_CONCURRENCY=1
+      - VINYL_MAX_CONNECTIONS=${VINYL_MAX_CONNECTIONS:-6}
     networks:
       - vinyl
 
@@ -113,7 +113,7 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    mem_limit: 256m
+    mem_limit: 512m
     cpus: 0.5
     pids_limit: 128
     logging:
@@ -129,7 +129,7 @@ services:
   #   docker compose --profile caddy up -d
   # Задайте ADMIN_DOMAIN (DNS на этот сервер) и ADMIN_BEHIND_PROXY=1.
   caddy:
-    image: caddy:2.10.2-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     profiles: ["caddy"]
     container_name: ts6dj-caddy
     restart: unless-stopped
@@ -156,13 +156,14 @@ services:
       - "${CADDY_HTTPS_PORT:-443}:443"
     environment:
       - ADMIN_DOMAIN=${ADMIN_DOMAIN:-admin.example.com}
-      - ADMIN_UPSTREAM=${ADMIN_UPSTREAM:-ts6dj:8080}
+      - ADMIN_UPSTREAM=ts6dj:${ADMIN_PORT:-8080}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
       - caddy-config:/config
     networks:
-      - proxy
+      proxy:
+        ipv4_address: 172.30.0.254
 
 volumes:
   ts6dj-data:

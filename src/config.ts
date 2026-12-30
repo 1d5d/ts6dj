@@ -20,7 +20,7 @@ function str(name: string, fallback?: string): string {
 function int(name: string, fallback: number, min: number, max: number): number {
   const raw = process.env[name];
   if (raw === undefined || raw === "") return fallback;
-  const value = Number.parseInt(raw, 10);
+  const value = /^-?\d+$/.test(raw) ? Number(raw) : NaN;
   if (Number.isNaN(value) || value < min || value > max) {
     throw new Error(`${name}: ожидалось целое число от ${min} до ${max}, получено «${raw}»`);
   }
@@ -30,7 +30,9 @@ function int(name: string, fallback: number, min: number, max: number): number {
 function bool(name: string, fallback: boolean): boolean {
   const raw = process.env[name];
   if (raw === undefined || raw === "") return fallback;
-  return raw === "1" || raw.toLowerCase() === "true" || raw.toLowerCase() === "yes";
+  if (/^(1|true|yes)$/i.test(raw)) return true;
+  if (/^(0|false|no)$/i.test(raw)) return false;
+  throw new Error(`${name}: ожидалось 1 или 0, true или false, yes или no`);
 }
 
 function vinylMode(name: string, fallback: VinylMode): VinylMode {
@@ -71,6 +73,9 @@ export interface Config {
   /** Пароль виртуального сервера, если есть */
   readonly serverPassword: string | undefined;
   /** Имя канала, в который бот входит при подключении */
+  readonly chatAccess?: "friends" | "public";
+  readonly moderatorUIDs?: readonly string[];
+  readonly djUIDs?: readonly string[];
   readonly channel: string;
   /** Пароль канала, если есть */
   readonly channelPassword: string | undefined;
@@ -149,6 +154,9 @@ export interface Config {
 }
 
 export function loadConfig(): Config {
+  const chatAccess = str("CHAT_ACCESS", "friends");
+  if (chatAccess !== "friends" && chatAccess !== "public") throw new Error("CHAT_ACCESS: friends или public");
+  const volumeMax = int("VOLUME_MAX", 150, 50, 300);
   const adminUser = process.env.ADMIN_USER || undefined;
   const adminPassword = process.env.ADMIN_PASSWORD || undefined;
   return {
@@ -159,8 +167,11 @@ export function loadConfig(): Config {
     privilegeKey: process.env.TS_PRIVILEGE_KEY || undefined,
     nickname: str("TS_NICKNAME", "ts6dj"),
     prefix: str("COMMAND_PREFIX", "!"),
-    defaultVolume: int("DEFAULT_VOLUME", 80, 0, 150),
-    volumeMax: int("VOLUME_MAX", 150, 50, 300),
+    defaultVolume: int("DEFAULT_VOLUME", Math.min(80, volumeMax), 0, volumeMax),
+    volumeMax,
+    chatAccess,
+    moderatorUIDs: list("MODERATOR_UIDS"),
+    djUIDs: list("DJ_UIDS"),
     searchResults: int("SEARCH_RESULTS", 5, 1, 10),
     queueMax: int("QUEUE_MAX", 200, 1, 1000),
     playlistMax: int("PLAYLIST_MAX", 100, 1, 500),

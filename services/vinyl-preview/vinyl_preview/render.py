@@ -103,12 +103,11 @@ def _open_source(data: bytes, max_pixels: int) -> tuple[Image.Image, int, int]:
     """Decode the first frame, honour EXIF rotation and enforce pixel limits."""
     if not data:
         raise ImageProcessingError("Файл пустой.")
-    if len(data) > 0:
-        # Explicit size check below replaces Pillow's heuristic bomb warning.
-        Image.MAX_IMAGE_PIXELS = None
+    if data.startswith((b"GIF87a", b"GIF89a", b"BM", b"II*\x00", b"MM\x00*")):
+        raise ImageProcessingError("Формат не поддерживается", code="unsupported_format")
     try:
-        image = Image.open(io.BytesIO(data))
-    except (UnidentifiedImageError, OSError, ValueError, SyntaxError):
+        image = Image.open(io.BytesIO(data), formats=tuple(ALLOWED_FORMATS))
+    except (UnidentifiedImageError, OSError, ValueError, SyntaxError, Image.DecompressionBombError):
         raise ImageProcessingError(
             "Не удалось распознать изображение. Поддерживаются JPEG, PNG и WebP."
         ) from None
@@ -266,11 +265,7 @@ def _face_ring(image: Image.Image) -> np.ndarray:
     not visible.
     """
     rgb = _flatten_rgb(image)
-    if rgb.width > _RING_SOURCE_MAX_WIDTH:
-        new_h = max(1, int(round(rgb.height * _RING_SOURCE_MAX_WIDTH / rgb.width)))
-        rgb = rgb.resize(
-            (_RING_SOURCE_MAX_WIDTH, new_h), Image.Resampling.LANCZOS, reducing_gap=2.0
-        )
+    rgb.thumbnail((_RING_SOURCE_MAX_WIDTH, _RING_SOURCE_MAX_WIDTH), Image.Resampling.LANCZOS)
     source = np.asarray(rgb, dtype=np.float32) / 255.0
 
     height, width = source.shape[:2]

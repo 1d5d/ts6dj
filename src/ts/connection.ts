@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync, linkSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { defaultClientShouldRetry, Client, generateIdentity, parseIdentity } from "@honeybbq/teamspeak/client";
 import { updateClient } from "@honeybbq/teamspeak";
@@ -8,18 +8,27 @@ import type { Config } from "../config.js";
 const IDENTITY_FILE = "identity.txt";
 
 /** Загружает identity бота из dataDir или создаёт новую и сохраняет. */
-async function loadOrCreateIdentity(dataDir: string) {
+export async function loadOrCreateIdentity(dataDir: string) {
   mkdirSync(dataDir, { recursive: true });
   const file = join(dataDir, IDENTITY_FILE);
   try {
     const exported = readFileSync(file, "utf8").trim();
-    if (exported.length > 0) return parseIdentity(exported);
+    if (!exported) throw new Error("пустой файл");
+    return await parseIdentity(exported);
   } catch (error) {
-    console.warn(`[identity] Не удалось прочитать ${file}, создаю новую identity:`, (error as Error).message);
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw new Error(`Восстановите ${file} из резервной копии и перезапустите бота`, { cause: error });
+    }
   }
   console.log("[identity] Генерирую новую identity (уровень безопасности 8)...");
   const identity = await generateIdentity(8);
-  writeFileSync(file, identity.export(), { mode: 0o600 });
+  const temp = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  writeFileSync(temp, identity.export(), { mode: 0o600, flag: "wx", flush: true });
+  try {
+    linkSync(temp, file);
+  } finally {
+    unlinkSync(temp);
+  }
   return identity;
 }
 
@@ -46,6 +55,7 @@ export async function connectBot({ config, onConnected, onDisconnected }: Connec
     reconnect: { shouldRetry: defaultClientShouldRetry },
   });
 
+  let generation = 0;
   client.on("connected", ({ reconnected }) => {
     console.log(`[ts] ${reconnected ? "Переподключено" : "Подключено"}: ${client.address}`);
     // Сервер ретранслирует наш голос, только если у нас «есть микрофон» и он не в муте.
@@ -55,15 +65,24 @@ export async function connectBot({ config, onConnected, onDisconnected }: Connec
       isOutputMuted: false,
       hasOutputHardware: true,
     }).catch((error) => console.warn("[ts] updateClient:", (error as Error).message));
-    onConnected?.(client, reconnected);
+    const current = ++generation;
+    void client.view.whenReady({ signal: AbortSignal.timeout(10_000) })
+      .then(() => {
+        if (current === generation) onConnected?.(client, reconnected);
+      })
+      .catch((error) => {
+        if (current !== generation) return;
+        console.error("[ts] Канал недоступен", error);
+        void client.disconnect().catch(() => undefined);
+      });
   });
 
   client.on("disconnected", ({ error, willReconnect }) => {
     console.error(`[ts] Отключено: ${error?.message ?? "чисто"}${willReconnect ? " (переподключаюсь)" : ""}`);
+    generation++;
     onDisconnected?.(willReconnect);
   });
 
   await client.connect();
-  await client.view.whenReady({ signal: AbortSignal.timeout(10_000) });
   return client;
 }

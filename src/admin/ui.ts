@@ -345,23 +345,40 @@ export const appJs = `'use strict';
   }
 
   function showLogin() {
+    state.session = (state.session || 0) + 1;
+    clearInterval(state.timer);
+    state.timer = null;
+    state.logs = [];
+    state.lastLogId = 0;
+    state.data = null;
+    renderLogs();
     stopSse();
     $('app').classList.add('hidden');
     $('login').classList.remove('hidden');
   }
   function showApp() {
+    if (!state.timer) state.timer = setInterval(function () {
+      if (!document.hidden) refresh();
+    }, 3000);
     $('login').classList.add('hidden');
     $('app').classList.remove('hidden');
   }
 
   // ---------- Состояние / шапка ----------
   function refresh() {
-    return api('GET', '/api/state').then(function (data) {
+    if (state.pending) return state.pending;
+    var session = state.session;
+    state.pending = api('GET', '/api/state').then(function (data) {
+      if (session !== state.session) return;
       state.data = data;
       renderHeader();
       renderQueue();
       renderStatus();
-    }).catch(function () {});
+      $('ts-status').removeAttribute('title');
+    }).catch(function () {
+      $('ts-status').textContent = 'Данные устарели';
+    }).finally(function () { state.pending = null; });
+    return state.pending;
   }
   function renderHeader() {
     var d = state.data;
@@ -425,15 +442,16 @@ export const appJs = `'use strict';
     if (!btn) return;
     var act = btn.getAttribute('data-act');
     var pos = parseInt(btn.getAttribute('data-pos'), 10);
+    var version = state.data.queueVersion;
     var req;
-    if (act === 'up') req = api('POST', '/api/queue/move', { from: pos, to: pos - 1 });
-    else if (act === 'down') req = api('POST', '/api/queue/move', { from: pos, to: pos + 1 });
-    else req = api('POST', '/api/queue/remove', { position: pos });
+    if (act === 'up') req = api('POST', '/api/queue/move', { version: version, from: pos, to: pos - 1 });
+    else if (act === 'down') req = api('POST', '/api/queue/move', { version: version, from: pos, to: pos + 1 });
+    else req = api('POST', '/api/queue/remove', { version: version, position: pos });
     req.then(refresh).catch(function (err) { alert(err.message); });
   });
   $('clear-queue').addEventListener('click', function () {
     if (!confirm('Очистить очередь? Текущий трек продолжится.')) return;
-    api('POST', '/api/queue/clear').then(refresh).catch(function (err) { alert(err.message); });
+    api('POST', '/api/queue/clear', { version: state.data.queueVersion }).then(refresh).catch(function (err) { alert(err.message); });
   });
   $('add-form').addEventListener('submit', function (ev) {
     ev.preventDefault();
@@ -495,22 +513,36 @@ export const appJs = `'use strict';
   }
   function openSse() {
     stopSse();
-    var es = new EventSource('/api/logs/stream?since=' + state.lastLogId);
+    var es = new EventSource('/api/logs/stream?since=' + state.lastLogId + '&generation=' + state.generation);
     es.onmessage = function (ev) {
       try {
         var line = JSON.parse(ev.data);
+        if (state.sse !== es) return;
+        var generation = ev.lastEventId.split(':')[0];
+        if (generation !== state.generation) {
+          state.logs = [];
+          state.lastLogId = 0;
+          state.generation = generation;
+        }
+        if (line.id <= state.lastLogId) return;
         state.logs.push(line);
         if (state.logs.length > 2000) state.logs.splice(0, state.logs.length - 2000);
         state.lastLogId = line.id;
-        renderLogs();
+        if (!state.logFrame) state.logFrame = requestAnimationFrame(function () {
+          state.logFrame = null;
+          renderLogs();
+        });
       } catch (e) { /* ignore malformed */ }
     };
     state.sse = es;
   }
   function loadLogs() {
+    var session = state.session;
     api('GET', '/api/logs').then(function (data) {
+      if (session !== state.session) return;
+      state.generation = data.generation;
       state.logs = data.lines || [];
-      state.lastLogId = data.nextId || 0;
+      state.lastLogId = state.logs.length ? state.logs[state.logs.length - 1].id : 0;
       renderLogs();
       openSse();
     }).catch(function () {});
@@ -821,10 +853,6 @@ export const appJs = `'use strict';
     renderHeader();
     renderQueue();
     renderStatus();
-    state.timer = setInterval(function () {
-      if (document.hidden) return;
-      refresh();
-    }, 3000);
   }).catch(function () {});
 })();
 `;

@@ -29,11 +29,11 @@ def _use_private_cookies(args):
         with open(source, "rb") as handle:
             current = handle.read()
     except OSError:
-        return args
+        raise RuntimeError("Не удалось прочитать файл cookies") from None
 
     state = _cookie_state
     if state["source"] != source or state["private"] is None or not os.path.exists(state["private"]):
-        fd, private = tempfile.mkstemp(prefix="ytdlp-cookies-", suffix=".txt")
+        fd, private = tempfile.mkstemp(dir=os.environ.get("TS6DJ_COOKIE_DIR"), prefix="ytdlp-cookies-", suffix=".txt")
         os.close(fd)
         state.update(source=source, private=private, snapshot=None)
 
@@ -110,13 +110,13 @@ def serve() -> None:
                 continue
             if request.get("cmd") == "quit":
                 break
-            args = _use_private_cookies(list(request.get("args") or []))
+            args = list(request.get("args") or [])
             out = io.StringIO()
             err = io.StringIO()
             rc = 0
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 try:
-                    yt_dlp.main(args)
+                    yt_dlp.main(_use_private_cookies(args))
                 except SystemExit as exc:
                     code = exc.code
                     rc = code if isinstance(code, int) else (0 if code is None else 1)

@@ -49,7 +49,7 @@ YouTube чаще требует cookies.
 
 ```bash
 sudo apt install -y ffmpeg python3-pip nodejs npm
-sudo pip install --break-system-packages -U yt-dlp   # либо pipx install yt-dlp
+sudo python3 -m pip install --break-system-packages -U yt-dlp
 npm ci && npm run build
 cp .env.example .env && nano .env
 npm start
@@ -258,8 +258,8 @@ docker compose exec ts6dj yt-dlp --js-runtimes node \
   конфиг `Caddyfile`, автоматический TLS Let's Encrypt). Задайте в `.env`:
   `ADMIN_DOMAIN=admin.example.com`, `ADMIN_BEHIND_PROXY=1`,
   `ADMIN_PUBLIC_ORIGIN=https://admin.example.com`,
-  `ADMIN_TRUSTED_PROXIES=172.30.0.0/24` и запустите
-  `docker compose --profile caddy up -d`. Caddy публикует только 80/443
+  `ADMIN_TRUSTED_PROXIES=172.30.0.254` и запустите
+  `docker compose -f docker-compose.yml -f compose.caddy.yml --profile caddy up -d`. Caddy публикует только 80/443
   (`CADDY_HTTP_PORT`/`CADDY_HTTPS_PORT`, если порты заняты) и проксирует в
   `ts6dj:8080` по внутренней сети; `ts6dj` доступен только localhost и внутренним
   сетям Docker. Заголовки HSTS, CSP, Permissions-Policy и COOP/CORP выставляются
@@ -291,3 +291,9 @@ npm run typecheck # tsc --noEmit
 
 Проект не связан с TeamSpeak Systems GmbH. Вы сами отвечаете за право воспроизводить
 контент и за соблюдение условий YouTube.
+
+## Права и лимиты
+
+В режиме `CHAT_ACCESS=friends` команды доступны всем. При `CHAT_ACCESS=public` бот принимает команды участников своего канала. DJ из `DJ_UIDS` могут управлять воспроизведением и применять next/now. Модераторы из `MODERATOR_UIDS` также могут остановить бота и редактировать очередь. Задайте UID через запятую. Команда `!queue 2` открывает вторую страницу. Общий лимит ошибок входа действует до проверки пароля, включая правильный пароль, до освобождения места в минутном окне.
+
+Для HTTP на localhost в Docker укажите `ADMIN_ALLOW_INSECURE=1` и `ADMIN_PUBLISH=127.0.0.1:8080`. Для Caddy используйте `ADMIN_ALLOW_INSECURE=0`, `ADMIN_BEHIND_PROXY=1`, HTTPS-адрес в `ADMIN_PUBLIC_ORIGIN` и `docker compose -f docker-compose.yml -f compose.caddy.yml --profile caddy up -d`. Для прямого TLS задайте оба пути сертификата и ключа и оставьте `ADMIN_BEHIND_PROXY=0`.

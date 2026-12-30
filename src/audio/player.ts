@@ -68,7 +68,7 @@ export class Player {
   }
 
   /** Загружает и запускает трек. Прошлый трек (если был) останавливается. */
-  async play(stream: ResolvedStream): Promise<void> {
+  async play(stream: ResolvedStream, pauseAtStart = false): Promise<void> {
     const generation = ++this.generation;
     this.stopPipeline();
 
@@ -102,6 +102,7 @@ export class Player {
     });
 
     this.pipeline = pipeline;
+    if (pauseAtStart) pipeline.pause();
     try {
       await pipeline.start();
     } catch (error) {
@@ -117,6 +118,7 @@ export class Player {
   }
 
   pause(): boolean {
+    if (this.state === "loading" && this.pipeline) { this.pipeline.pause(); return true; }
     if (this.state !== "playing" || this.pipeline === null) return false;
     this.pipeline.pause();
     this.pausedAt = performance.now();
@@ -125,6 +127,7 @@ export class Player {
   }
 
   resume(): boolean {
+    if (this.state === "loading" && this.pipeline) { this.pipeline.resume(); return true; }
     if (this.state !== "paused" || this.pipeline === null) return false;
     if (this.pausedAt !== null) {
       this.pausedForMs += performance.now() - this.pausedAt;

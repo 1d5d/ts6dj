@@ -1,3 +1,4 @@
+import { RateLimiter } from "../admin/ratelimit.js";
 import { sendChannelMessage, sendPrivateMessage } from "@honeybbq/teamspeak";
 import type { Client } from "@honeybbq/teamspeak/client";
 import type { TextMessageEvent } from "@honeybbq/teamspeak";
@@ -10,22 +11,30 @@ import {
   isYouTubeUrl,
   resolvePlaylist,
   searchTracks,
-  downloadTrackWithMeta,
   type TrackInfo,
   type YtdlpError,
 } from "../audio/ytdlp.js";
 import { formatDuration } from "../audio/encoder.js";
 import { ru } from "../i18n/ru.js";
 
+export class ChatLimits {
+  readonly commands = new RateLimiter(12, 10_000);
+  readonly requests = new RateLimiter(4, 30_000);
+  readonly shared = new RateLimiter(16, 30_000);
+  readonly outgoing = new RateLimiter(10, 5_000);
+}
+
 export interface ChatRouterDeps {
   readonly client: Client;
   readonly config: Config;
   readonly controller: MusicController;
   readonly searches: SearchSessions;
+  readonly limits?: ChatLimits;
 }
 
 /** Ответ отправляется туда же, откуда пришла команда: в личку или в канал. */
 async function reply(deps: ChatRouterDeps, event: TextMessageEvent, text: string): Promise<void> {
+  if (deps.limits && !deps.limits.outgoing.take("chat").allowed) return;
   try {
     if (event.targetMode === 1) {
       await sendPrivateMessage(deps.client, event.invokerID, text);
@@ -94,6 +103,7 @@ async function addAndReport(
 ): Promise<void> {
   try {
     const result = await deps.controller.add(track, nick, uid, cachedPath, mode);
+    if (result.cancelled) return;
     if (result.started) {
       // add() разрешается, когда кадры уже пошли — «играет» честно.
       await reply(deps, event, ru.nowPlaying(track.title, nick));
@@ -111,15 +121,22 @@ async function addAndReport(
 async function handlePlay(deps: ChatRouterDeps, event: TextMessageEvent, rawArgument: string): Promise<void> {
   const { config, controller, searches } = deps;
   const nick = event.invokerName;
-  const uid = String(event.invokerUID);
+  const uid = String(event.invokerUID || `client-${event.invokerID}`);
   const { mode, query: argument } = parsePlayMode(rawArgument);
+  const signal = controller.beginRequest(mode);
+
+  if (mode !== "now" && controller.availableSlots === 0) {
+    await reply(deps, event, ru.errors.queueFull());
+    return;
+  }
 
   // 1. Выбор из результатов поиска: «!play 3».
   if (/^\d+$/.test(argument)) {
-    const position = Number.parseInt(argument, 10);
+    const position = /^\d+$/.test(argument) ? Number(argument) : NaN;
     const picked = searches.pick(uid, position);
     if (picked !== null) {
       await reply(deps, event, ru.fetchingTitle(picked.title));
+      if (signal.aborted) return;
       await addAndReport(deps, event, picked, nick, uid, undefined, mode);
       return;
     }
@@ -144,7 +161,9 @@ async function handlePlay(deps: ChatRouterDeps, event: TextMessageEvent, rawArgu
           await reply(deps, event, ru.errors.noResults());
           return;
         }
-        const { added, skipped } = await enqueueTracks(controller, tracks, nick, uid, mode);
+        if (signal.aborted) return;
+        const { added, skipped, cancelled } = await enqueueTracks(controller, tracks, nick, uid, mode);
+        if (cancelled) return;
         await reply(deps, event, ru.playlistAdded(added.length, skipped));
       } catch (error) {
         await reply(deps, event, describeError(error));
@@ -155,12 +174,13 @@ async function handlePlay(deps: ChatRouterDeps, event: TextMessageEvent, rawArgu
     // Сначала мгновенный ответ «качаю», финальный — по результату add.
     try {
       await reply(deps, event, ru.fetching());
-      const withMeta = await downloadTrackWithMeta(argument, config.cacheDir);
+      const withMeta = await controller.prepareSource(argument, signal);
+      if (signal.aborted) return;
       await addAndReport(deps, event, {
         id: withMeta.id,
         title: withMeta.title,
         durationSec: withMeta.durationSec,
-        webpageUrl: argument,
+        webpageUrl: `https://www.youtube.com/watch?v=${withMeta.id}`,
       }, nick, uid, withMeta.path, mode);
     } catch (error) {
       await reply(deps, event, describeError(error));
@@ -172,7 +192,8 @@ async function handlePlay(deps: ChatRouterDeps, event: TextMessageEvent, rawArgu
   // и качает первый обычный трек (--max-downloads 1).
   try {
     await reply(deps, event, ru.searchFetching(argument));
-    const withMeta = await downloadTrackWithMeta(`ytsearch5:${argument}`, config.cacheDir);
+    const withMeta = await controller.prepareSource(`ytsearch5:${argument}`, signal);
+    if (signal.aborted) return;
     await addAndReport(deps, event, {
       id: withMeta.id,
       title: withMeta.title,
@@ -191,14 +212,31 @@ export function handleChatMessage(deps: ChatRouterDeps, event: TextMessageEvent)
   const parsed = parseCommand(prefix, event.message);
   if (parsed === null) return;
   const { command, argument } = parsed;
-  const uid = String(event.invokerUID);
+  const limits = deps.limits;
+  const key = String(event.invokerUID || event.invokerID);
+  if (limits && !limits.commands.take(key).allowed) return;
+  if (limits && ["play", "p", "search", "s"].includes(command) &&
+      (!limits.requests.take(key).allowed || !limits.shared.take("all").allowed)) {
+    void reply(deps, event, ru.errors.busy());
+    return;
+  }
+  if (config.chatAccess === "public") {
+    const ownChannel = deps.client.view.clientsIn(deps.client.channelID).some((entry) => entry.id === event.invokerID);
+    if (!ownChannel) return;
+    const moderator = config.moderatorUIDs?.includes(key) === true;
+    const dj = moderator || config.djUIDs?.includes(key) === true;
+    if (!moderator && ["remove", "rm", "move", "clear", "stop"].includes(command)) return;
+    if (!dj && (["pause", "resume", "skip", "next", "volume", "vol", "v", "radio"].includes(command) ||
+        (["play", "p"].includes(command) && parsePlayMode(argument).mode !== "normal"))) return;
+  }
+  const uid = String(event.invokerUID || `client-${event.invokerID}`);
   const nick = event.invokerName;
 
   void (async () => {
     switch (command) {
       case "help":
       case "start": {
-        await reply(deps, event, ru.help(prefix));
+        await reply(deps, event, ru.help(prefix, config.volumeMax));
         return;
       }
 
@@ -270,7 +308,13 @@ export function handleChatMessage(deps: ChatRouterDeps, event: TextMessageEvent)
       case "queue":
       case "q": {
         const current = controller.nowPlayingInfo;
+        const page = argument === "" ? 1 : Number(argument);
         const items = controller.queueSnapshot();
+        if (!/^\d*$/.test(argument) || !Number.isSafeInteger(page) || page < 1 || page > Math.max(1, Math.ceil(items.length / 5))) {
+          await reply(deps, event, `Укажите страницу от 1 до ${Math.max(1, Math.ceil(items.length / 5))}`);
+          return;
+        }
+        const offset = (page - 1) * 5;
         await reply(
           deps,
           event,
@@ -283,20 +327,20 @@ export function handleChatMessage(deps: ChatRouterDeps, event: TextMessageEvent)
                   total: current.positionLabel.split(" / ")[1] ?? "?:??",
                   requestedBy: current.requestedBy,
                 },
-            items.map((q, i) => ({
-              index: i + 1,
-              title: q.track.title,
+            items.slice(offset, offset + 5).map((q, i) => ({
+              index: offset + i + 1,
+              title: q.track.title.slice(0, 100),
               duration: formatDuration(q.track.durationSec),
-              requestedBy: q.requestedBy,
+              requestedBy: q.requestedBy.slice(0, 30),
             })),
-          ),
+          ) + (items.length > 5 ? `\nСтраница ${page}/${Math.ceil(items.length / 5)} · ${prefix}queue <номер>` : ""),
         );
         return;
       }
 
       case "remove":
       case "rm": {
-        const position = Number.parseInt(argument, 10);
+        const position = /^\d+$/.test(argument) ? Number(argument) : NaN;
         if (Number.isNaN(position)) {
           await reply(deps, event, `Укажите номер трека: ${prefix}remove 2`);
           return;
@@ -346,7 +390,7 @@ export function handleChatMessage(deps: ChatRouterDeps, event: TextMessageEvent)
       case "volume":
       case "vol":
       case "v": {
-        const value = Number.parseInt(argument, 10);
+        const value = /^\d+$/.test(argument) ? Number(argument) : NaN;
         if (Number.isNaN(value)) {
           await reply(deps, event, ru.errors.usageVolume(prefix, config.volumeMax));
           return;

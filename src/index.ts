@@ -1,8 +1,8 @@
-import { handleChatMessage, type ChatRouterDeps } from "./ts/chat.js";
+import { ChatLimits, handleChatMessage, type ChatRouterDeps } from "./ts/chat.js";
 import { connectBot } from "./ts/connection.js";
 import { SearchSessions } from "./queue/search.js";
 import { MusicController } from "./controller.js";
-import { configurePlayerPool, prewarmYtdlp } from "./audio/ytdlp.js";
+import { configurePlayerPool, prewarmYtdlp, shutdownWorkers } from "./audio/ytdlp.js";
 import { loadConfig } from "./config.js";
 import { LogCapture } from "./admin/logcapture.js";
 import { startAdminServer, type AdminServer } from "./admin/server.js";
@@ -14,16 +14,29 @@ import {
 import { AvatarManager } from "./avatarManager.js";
 import { ru } from "./i18n/ru.js";
 import type { Client } from "@honeybbq/teamspeak/client";
+import { mkdirSync, realpathSync, rmSync as removeReady, writeFileSync, lstatSync } from "node:fs";
 import { join } from "node:path";
 
 async function main(): Promise<void> {
   const config = loadConfig();
+  mkdirSync(config.dataDir, { recursive: true });
+  mkdirSync(config.cacheDir, { recursive: true });
+  if (realpathSync(config.cacheDir) === realpathSync(config.dataDir)) {
+    throw new Error("Выделите для CACHE_DIR отдельный каталог");
+  }
+  const readiness = join(config.dataDir, "ts-ready");
+  removeReady(readiness, { force: true });
+  let closing = false;
   const vinylPreviewUrl = config.avatarVinylEnabled ? config.vinylPreviewUrl : undefined;
   const searches = new SearchSessions();
+  const limits = new ChatLimits();
   let controller: MusicController | null = null;
   let client: Client | null = null;
   let tsConnected = false;
   let admin: AdminServer | null = null;
+  setInterval(() => {
+    if (tsConnected && !closing) writeFileSync(readiness, String(process.pid), { mode: 0o600 });
+  }, 10_000).unref();
 
   // Рантайм-настройки пула конфигураций YouTube (порядок/выключенные кандидаты).
   configurePlayerPool(join(config.dataDir, "admin-state.json"));
@@ -41,11 +54,15 @@ async function main(): Promise<void> {
   });
 
   const shutdown = (signal: string): void => {
+    if (closing) return;
+    closing = true;
+    removeReady(readiness, { force: true });
+    setTimeout(() => process.exit(1), 5000).unref();
     console.log(`\n[ts6dj] Получен ${signal}, останавливаюсь...`);
     controller?.stopAll();
     const closeAdmin = admin?.close() ?? Promise.resolve();
     const disconnect = client?.disconnect().catch(() => undefined) ?? Promise.resolve();
-    void Promise.allSettled([closeAdmin, disconnect]).finally(() => process.exit(0));
+    void Promise.allSettled([closeAdmin, disconnect, shutdownWorkers()]).finally(() => process.exit(0));
   };
   process.on("SIGINT", () => shutdown("SIGINT"));
   process.on("SIGTERM", () => shutdown("SIGTERM"));
@@ -55,11 +72,11 @@ async function main(): Promise<void> {
   prewarmYtdlp();
 
   // Очищаем кэш треков от прошлого запуска (файлы с .part могли остаться).
-  const { mkdirSync, readdirSync, rmSync } = await import("node:fs");
+  const { readdirSync, rmSync } = await import("node:fs");
   try {
     mkdirSync(config.cacheDir, { recursive: true });
     for (const name of readdirSync(config.cacheDir)) {
-      if (name.endsWith(".part")) rmSync(`${config.cacheDir}/${name}`, { force: true });
+      if (/^[\w-]+\.\w+\.\d+\.[\da-f-]+\.part$/.test(name) && lstatSync(join(config.cacheDir, name)).isFile()) rmSync(`${config.cacheDir}/${name}`, { force: true });
     }
   } catch (error) {
     console.warn("[cache] Не удалось очистить кэш:", (error as Error).message);
@@ -100,13 +117,16 @@ async function main(): Promise<void> {
         getAvatarStatus: () => avatar.getStatus(),
       });
     } catch (error) {
-      console.error("[admin] Не удалось запустить панель:", (error as Error).message);
+      throw new Error("Не удалось запустить панель", { cause: error });
     }
   } else {
     console.log("[admin] Панель выключена (не заданы ADMIN_USER/ADMIN_PASSWORD)");
   }
 
+  let bound: Client | null = null;
+  let updateEmpty = (): void => {};
   const connected = async (c: Client, reconnected: boolean): Promise<void> => {
+    if (closing) return;
     client = c;
     tsConnected = true;
     // После (пере)подключения применяем аватар заново: при первом коннекте
@@ -130,7 +150,7 @@ async function main(): Promise<void> {
           onTrackFailed: (reason) => {
             console.warn(`[player] Трек не удался: ${reason}`);
             void import("@honeybbq/teamspeak")
-              .then(({ sendChannelMessage }) => sendChannelMessage(c, ru.errors.trackFailed(undefined, reason)))
+              .then(({ sendChannelMessage }) => sendChannelMessage(c, ru.errors.trackFailed(undefined, ru.errors.unknown())))
               .catch(() => undefined);
           },
           onRadioAdded: (tracks) => {
@@ -142,9 +162,11 @@ async function main(): Promise<void> {
         },
         (frame) => {
           try {
+            if (!tsConnected) return;
             c.sendVoice(frame, 5 /* Codec.OpusMusic */);
           } catch (error) {
             // NotConnectedError при разрыве соединения — кадры пропадут, это не страшно.
+            controller?.setDisconnected(true);
             console.warn("[voice] Кадр не отправлен:", (error as Error).message);
           }
         },
@@ -156,6 +178,32 @@ async function main(): Promise<void> {
       );
     }
 
+    if (bound !== c) {
+      bound = c;
+
+      // Команды чата.
+      c.on("textMessage", (message) => {
+        if (!tsConnected || controller === null) return;
+        const deps: ChatRouterDeps = { client: c, config, controller, searches, limits };
+        handleChatMessage(deps, message);
+      });
+
+      // Автопауза в пустом канале.
+      if (config.autoPause) {
+        updateEmpty = (): void => {
+          if (!tsConnected || controller === null) return;
+          const others = c.view.clientsIn(c.channelID).filter((entry) => entry.id !== c.clientID);
+          controller.setChannelEmpty(others.length === 0);
+        };
+        c.on("clientEnter", updateEmpty);
+        c.on("clientLeave", updateEmpty);
+        c.on("clientMoved", updateEmpty);
+      }
+    }
+    updateEmpty();
+    controller.setDisconnected(false);
+    writeFileSync(readiness, String(process.pid), { mode: 0o600 });
+
     if (!reconnected) {
       try {
         const { sendChannelMessage } = await import("@honeybbq/teamspeak");
@@ -164,38 +212,25 @@ async function main(): Promise<void> {
         console.warn("[ts] Приветствие не отправлено:", (error as Error).message);
       }
     }
-
-    // Команды чата.
-    c.on("textMessage", (message) => {
-      if (controller === null) return;
-      const deps: ChatRouterDeps = { client: c, config, controller, searches };
-      handleChatMessage(deps, message);
-    });
-
-    // Автопауза в пустом канале.
-    if (config.autoPause) {
-      const updateEmpty = (): void => {
-        if (controller === null) return;
-        const others = c.view.clientsIn(c.channelID).filter((entry) => entry.id !== c.clientID);
-        controller.setChannelEmpty(others.length === 0);
-      };
-      c.on("clientEnter", updateEmpty);
-      c.on("clientLeave", updateEmpty);
-      c.on("clientMoved", updateEmpty);
-      updateEmpty();
-    }
   };
 
   console.log(`[ts6dj] Подключаюсь к ${config.host}, канал «${config.channel}»...`);
-  await connectBot({
+  client = await connectBot({
     config,
     onConnected: (c, reconnected) => {
-      void connected(c, reconnected);
+      void connected(c, reconnected).catch((error) => console.error("[ts] Инициализация:", error));
     },
     onDisconnected: (willReconnect) => {
       tsConnected = false;
-      if (!willReconnect) process.exitCode = 1;
+      searches.clear();
+      controller?.setDisconnected(true);
+      removeReady(readiness, { force: true });
+      if (!willReconnect && !closing) console.error("[ts] Повторное подключение отключено. Панель доступна для перезапуска.");
     },
+  }).catch((error) => {
+    console.error("[ts] Подключение не удалось:", error);
+    if (!admin) throw error;
+    return null;
   });
 }
 

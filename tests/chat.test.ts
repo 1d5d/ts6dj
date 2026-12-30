@@ -103,11 +103,13 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 function makeEvent(message: string): TextMessageEvent {
   return {
     targetMode: 2,
-    invokerID: "1",
-    invokerUID: "uid1",
+    targetID: 1 as TextMessageEvent["targetID"],
+    invokerGroups: [],
+    invokerID: 1 as TextMessageEvent["invokerID"],
+    invokerUID: "uid1" as TextMessageEvent["invokerUID"],
     invokerName: "юзер",
     message,
-  } as TextMessageEvent;
+  };
 }
 
 describe("chat: двухфазные ответы !play / !search", () => {
@@ -131,7 +133,7 @@ describe("chat: двухфазные ответы !play / !search", () => {
   beforeEach(() => {
     messages.length = 0;
     controller = new MusicController(
-      { onNowPlaying: () => {}, onQueueEmpty: () => {}, onTrackFailed: () => {} },
+      { onNowPlaying: () => {}, onQueueEmpty: () => {}, onTrackFailed: () => {}, onRadioAdded: () => {} },
       () => {},
       50,
       80,
@@ -175,7 +177,7 @@ describe("chat: двухфазные ответы !play / !search", () => {
     await wait(META_DELAY_MS + 100);
     expect(messages).toHaveLength(2);
     expect(messages[1]).not.toContain("Играет");
-    expect(messages[1].length).toBeGreaterThan(0);
+    expect(messages[1]?.length).toBeGreaterThan(0);
   });
 
   it("второй трек: «Качаю» → «в очереди (позиция …)»", async () => {

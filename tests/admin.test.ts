@@ -20,6 +20,8 @@ const track = (id: string): TrackInfo => ({
 });
 
 class FakeController {
+  readonly availableSlots = 100;
+  beginRequest(): AbortSignal { return new AbortController().signal; }
   state = "playing";
   volume = 80;
   isRadioEnabled = true;
@@ -242,7 +244,7 @@ async function request(
     headers["Content-Type"] = "application/json";
     body = JSON.stringify(opts.body);
   }
-  const res = await fetch(`http://127.0.0.1:${port}${path}`, { method, headers, body });
+  const res = await fetch(`http://127.0.0.1:${port}${path}`, { method, headers, ...(body === undefined ? {} : { body }) });
   const text = await res.text();
   let json: unknown = null;
   try {
@@ -384,6 +386,12 @@ describe("админ-панель: API", () => {
     expect(skip.json.skip.nextTitle).toBe("Следующий");
     const volume = await post(ctx.port, "/api/player", { volume: 55 }, cookie);
     expect(volume.json.volume).toBe(55);
+    const before = await request(ctx.port, "GET", "/api/state", { cookie });
+    const invalid = await post(ctx.port, "/api/player", { action: "stop", volume: 500 }, cookie);
+    expect(invalid.status).toBe(400);
+    const after = await request(ctx.port, "GET", "/api/state", { cookie });
+    expect(after.json.nowPlaying).toEqual(before.json.nowPlaying);
+    expect(after.json.queue).toEqual(before.json.queue);
     const tooLoud = await post(ctx.port, "/api/player", { volume: 500 }, cookie);
     expect(tooLoud.status).toBe(400);
     const radio = await post(ctx.port, "/api/player", { radio: false }, cookie);
@@ -715,8 +723,8 @@ describe("админ-панель: безопасность", () => {
       expect(res.headers.get("set-cookie")).toContain("Secure");
       expect(res.headers.get("strict-transport-security")).toContain("max-age=31536000");
       const direct = await post(proxied.port, "/api/login", { user: "admin", password: "secret" });
-      expect(direct.status).toBe(200);
-      expect(direct.headers.get("set-cookie")).not.toContain("Secure");
+      expect(direct.status).toBe(403);
+      expect(direct.headers.get("set-cookie")).toBeNull();
     } finally {
       await proxied.admin.close();
     }

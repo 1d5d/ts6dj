@@ -6,9 +6,9 @@ import type { Config } from "../config.js";
 import type { MusicController, PlayMode } from "../controller.js";
 import type { TrackInfo } from "../audio/ytdlp.js";
 import {
-  downloadTrackWithMeta,
   isPlaylistUrl,
   isYouTubeUrl,
+  extractVideoId,
   playerPoolStatus,
   probeCandidate,
   resetCandidateBreaker,
@@ -73,6 +73,7 @@ export interface AdminServer {
 }
 
 interface AdminRuntime {
+  readonly streams: Map<ServerResponse, { sessionToken: string; revoke: () => void }>;
   readonly auth: Auth;
   readonly useTls: boolean;
   readonly trustedProxies: readonly string[];
@@ -186,6 +187,7 @@ async function fetchThumbnail(id: string): Promise<CachedThumb | null> {
         const timer = setTimeout(() => controller.abort(), THUMB_TIMEOUT_MS);
         try {
           const response = await fetch(`https://i.ytimg.com/vi/${id}/${file}`, {
+            redirect: "error",
             signal: controller.signal,
           });
           if (!response.ok) {
@@ -199,7 +201,12 @@ async function fetchThumbnail(id: string): Promise<CachedThumb | null> {
           }
           const data = await readResponseLimited(response, THUMB_MAX_BYTES);
           if (data === null) continue;
-          const entry: CachedThumb = { contentType, data };
+          const bytes = Buffer.from(data);
+          const mime = bytes.subarray(0, 3).equals(Buffer.from([255, 216, 255])) ? "image/jpeg"
+            : bytes.subarray(0, 8).toString("hex") === "89504e470d0a1a0a" ? "image/png"
+            : bytes.toString("ascii", 0, 4) === "RIFF" && bytes.toString("ascii", 8, 12) === "WEBP" ? "image/webp" : null;
+          if (!mime) continue;
+          const entry: CachedThumb = { contentType: mime, data };
           thumbCache.set(id, entry);
           thumbCacheBytes += data.length;
           evictThumbCache();
@@ -344,7 +351,7 @@ async function readJsonObject(req: IncomingMessage): Promise<JsonBodyResult> {
 }
 
 /** Защита от CSRF: кастомный заголовок, Sec-Fetch-Site и совпадение Origin. */
-function checkCsrf(req: IncomingMessage, publicOrigin: string | undefined): boolean {
+function checkCsrf(req: IncomingMessage, publicOrigin: string | undefined, secure: boolean): boolean {
   if (req.headers["x-requested-with"] !== "ts6dj-admin") return false;
   const fetchSite = req.headers["sec-fetch-site"];
   if (fetchSite !== undefined) {
@@ -356,10 +363,10 @@ function checkCsrf(req: IncomingMessage, publicOrigin: string | undefined): bool
   if (origin === undefined) return true;
   try {
     const parsed = new URL(origin);
-    if (publicOrigin !== undefined && parsed.origin === publicOrigin) return true;
+    if (publicOrigin !== undefined) return parsed.origin === publicOrigin;
     const host = req.headers.host;
     if (host === undefined) return false;
-    return parsed.host === host;
+    return parsed.origin === `${secure ? "https" : "http"}://${host}`;
   } catch {
     return false;
   }
@@ -391,6 +398,7 @@ function parseTrackInfo(value: unknown): TrackInfo | null {
   if (typeof webpageUrl !== "string" || !/^https?:\/\//i.test(webpageUrl) || !isYouTubeUrl(webpageUrl)) {
     return null;
   }
+  if (extractVideoId(webpageUrl) !== idRaw) return null;
   const durationRaw = obj["durationSec"];
   const durationSec =
     typeof durationRaw === "number" && Number.isFinite(durationRaw) && durationRaw >= 0
@@ -405,7 +413,7 @@ function parseTrackInfo(value: unknown): TrackInfo | null {
     id: idRaw,
     title: title.slice(0, MAX_TITLE_LENGTH),
     durationSec,
-    webpageUrl,
+    webpageUrl: `https://www.youtube.com/watch?v=${idRaw}`,
     uploader,
   };
 }
@@ -479,6 +487,7 @@ async function handleState(deps: AdminDeps, res: ServerResponse): Promise<void> 
             positionSec: controller.positionSec,
             positionLabel: info.positionLabel,
           },
+    queueVersion: controller?.queueVersion ?? 0,
     queue:
       controller === null
         ? []
@@ -550,16 +559,23 @@ async function handleQueueAdd(
   ip: string,
 ): Promise<void> {
   if (!enforceLimit(runtime.limiters.queueAdd, ip, res)) return;
-  const body = await readJsonObject(req);
-  if (!body.ok) return sendBodyError(res, body);
-  const mode = parseMode(body.value["mode"]);
   const controller = requireController(deps, res);
   if (controller === null) return;
+  const stopped = controller.beginRequest("normal");
+  const body = await readJsonObject(req);
+  if (!body.ok) return sendBodyError(res, body);
+  if (stopped.aborted) return sendError(res, 409, "заявка отменена");
+  const rawMode = body.value["mode"];
+  if (rawMode !== undefined && rawMode !== parseMode(rawMode)) return sendError(res, 400, "неверный режим");
+  const mode = parseMode(rawMode);
+  if (mode !== "now" && controller.availableSlots === 0) return sendError(res, 409, "очередь заполнена");
+  const signal = controller.beginRequest(mode);
 
   if (body.value["track"] !== undefined) {
     const track = parseTrackInfo(body.value["track"]);
     if (track === null) return sendError(res, 400, "некорректные данные трека");
     const result = await controller.add(track, ADMIN_REQUESTER, undefined, undefined, mode);
+    if (result.cancelled) return sendError(res, 409, "заявка отменена");
     const added = result.started || result.position !== null ? 1 : 0;
     return sendJson(res, 200, {
       ok: true,
@@ -593,14 +609,15 @@ async function handleQueueAdd(
   if (isYouTubeUrl(source) && isPlaylistUrl(source)) {
     const tracks = await resolvePlaylist(source, deps.config.playlistMax);
     if (tracks.length === 0) return sendError(res, 404, "плейлист пуст или недоступен");
-    const { added, skipped } = await enqueueTracks(controller, tracks, ADMIN_REQUESTER, undefined, mode);
-    return sendJson(res, 200, { ok: true, added: added.length, started: added.length > 0, position: null, skipped });
+    if (signal.aborted) return sendError(res, 409, "заявка отменена");
+    const { added, skipped, started, cancelled } = await enqueueTracks(controller, tracks, ADMIN_REQUESTER, undefined, mode);
+    if (cancelled) return sendError(res, 409, "заявка отменена");
+    return sendJson(res, 200, { ok: true, added: added.length, started, position: null, skipped });
   }
 
-  const withMeta = isYouTubeUrl(source)
-    ? await downloadTrackWithMeta(source, deps.config.cacheDir)
-    : await downloadTrackWithMeta(`ytsearch5:${source}`, deps.config.cacheDir);
-  const webpageUrl = isYouTubeUrl(source) ? source : `https://www.youtube.com/watch?v=${withMeta.id}`;
+  const withMeta = await controller.prepareSource(isYouTubeUrl(source) ? source : `ytsearch5:${source}`, signal);
+  if (signal.aborted) return sendError(res, 409, "заявка отменена");
+  const webpageUrl = `https://www.youtube.com/watch?v=${withMeta.id}`;
   const result = await controller.add(
     { id: withMeta.id, title: withMeta.title, durationSec: withMeta.durationSec, webpageUrl },
     ADMIN_REQUESTER,
@@ -608,6 +625,7 @@ async function handleQueueAdd(
     withMeta.path,
     mode,
   );
+  if (result.cancelled) return sendError(res, 409, "заявка отменена");
   const added = result.started || result.position !== null ? 1 : 0;
   sendJson(res, 200, { ok: true, added, started: result.started, position: result.position, skipped: 1 - added });
 }
@@ -623,6 +641,9 @@ async function handleQueueMutation(
   const controller = requireController(deps, res);
   if (controller === null) return;
 
+  if (body.value["version"] !== undefined && body.value["version"] !== controller.queueVersion) {
+    return sendError(res, 409, "Очередь изменилась, обновите список");
+  }
   if (path === "/api/queue/clear") {
     const removed = controller.clearQueue();
     return sendJson(res, 200, { ok: true, removed });
@@ -660,6 +681,9 @@ async function handlePlayer(deps: AdminDeps, req: IncomingMessage, res: ServerRe
   if (action === undefined && volume === undefined && radio === undefined) {
     return sendError(res, 400, "пустой запрос");
   }
+  if (volume !== undefined && (typeof volume !== "number" || !Number.isInteger(volume) ||
+      volume < 0 || volume > deps.config.volumeMax)) return sendError(res, 400, "некорректная громкость");
+  if (radio !== undefined && typeof radio !== "boolean") return sendError(res, 400, "radio должно быть boolean");
   const result: Record<string, unknown> = { ok: true };
   if (action !== undefined) {
     if (action === "pause") result["changed"] = controller.pause();
@@ -668,19 +692,11 @@ async function handlePlayer(deps: AdminDeps, req: IncomingMessage, res: ServerRe
     else if (action === "stop") result["cleared"] = controller.stopAll();
     else return sendError(res, 400, "неизвестное действие");
   }
-  if (volume !== undefined) {
-    if (typeof volume !== "number" || !Number.isFinite(volume)) {
-      return sendError(res, 400, "некорректная громкость");
-    }
-    const rounded = Math.round(volume);
-    if (rounded < 0 || rounded > deps.config.volumeMax) {
-      return sendError(res, 400, `громкость должна быть от 0 до ${deps.config.volumeMax}`);
-    }
-    controller.setVolume(rounded);
+  if (typeof volume === "number") {
+    controller.setVolume(volume);
     result["volume"] = controller.volume;
   }
-  if (radio !== undefined) {
-    if (typeof radio !== "boolean") return sendError(res, 400, "radio должно быть boolean");
+  if (typeof radio === "boolean") {
     result["radioEnabled"] = controller.setRadioEnabled(radio);
   }
   sendJson(res, 200, result);
@@ -711,7 +727,8 @@ async function handleAvatarMode(
   try {
     result = await deps.setAvatarMode(mode);
   } catch (error) {
-    return sendError(res, 502, error instanceof Error ? error.message : "не удалось применить режим");
+    console.warn("[admin] Ошибка аватара", error);
+    return sendError(res, 502, "не удалось применить режим");
   }
   sendJson(res, 200, {
     ok: true,
@@ -749,11 +766,17 @@ function handleLogStream(
   }
   runtime.activeSseBySession.set(sessionToken, current + 1);
   runtime.activeSseTotal++;
-  const sinceRaw = Number.parseInt(url.searchParams.get("since") ?? "0", 10);
-  const sinceId = Number.isFinite(sinceRaw) && sinceRaw > 0 ? sinceRaw : 0;
+  const sinceRaw = Number(url.searchParams.get("since") ?? "0");
+  const cursor = String(req.headers["last-event-id"] ?? "").split(":");
+  const generation = req.headers["last-event-id"] ? cursor[0] : url.searchParams.get("generation");
+  const requested = cursor[1] === undefined ? sinceRaw : Number(cursor[1]);
+  const sinceId = (!generation || generation === deps.capture.generation) && Number.isSafeInteger(requested)
+    && requested > 0 ? requested : 0;
 
   let closed = false;
   let keepalive: NodeJS.Timeout | undefined;
+  let expires: NodeJS.Timeout | undefined;
+  let off: (() => void) | undefined;
   let unsubscribe: (() => void) | undefined;
   let draining = false;
   let pending: string[] = [];
@@ -761,10 +784,13 @@ function handleLogStream(
   const cleanup = (): void => {
     if (closed) return;
     closed = true;
+    off?.();
+    clearTimeout(expires);
     if (keepalive !== undefined) clearInterval(keepalive);
     if (unsubscribe !== undefined) unsubscribe();
     pending = [];
     pendingBytes = 0;
+    runtime.streams.delete(res);
     runtime.activeSseTotal = Math.max(0, runtime.activeSseTotal - 1);
     const count = (runtime.activeSseBySession.get(sessionToken) ?? 1) - 1;
     if (count <= 0) runtime.activeSseBySession.delete(sessionToken);
@@ -774,7 +800,7 @@ function handleLogStream(
     while (!closed && !draining && pending.length > 0) {
       const chunk = pending.shift();
       if (chunk === undefined) break;
-      pendingBytes = Math.max(0, pendingBytes - chunk.length);
+      pendingBytes = Math.max(0, pendingBytes - Buffer.byteLength(chunk));
       if (!res.write(chunk)) {
         draining = true;
         res.once("drain", () => {
@@ -785,10 +811,15 @@ function handleLogStream(
       }
     }
   };
+  const revoke = (): void => {
+    cleanup();
+    res.end();
+  };
   const send = (chunk: string): void => {
+    if (!closed && runtime.auth.authenticate(req) !== sessionToken) return revoke();
     if (closed || res.writableEnded) return;
     pending.push(chunk);
-    pendingBytes += chunk.length;
+    pendingBytes += Buffer.byteLength(chunk);
     if (pending.length > MAX_PENDING_SSE_CHUNKS || pendingBytes > MAX_PENDING_SSE_BYTES) {
       cleanup();
       res.end();
@@ -797,6 +828,9 @@ function handleLogStream(
     if (!draining) flush();
   };
 
+  off = runtime.auth.onRevoke(sessionToken, revoke);
+  expires = setTimeout(revoke, runtime.auth.remainingMs(sessionToken));
+  runtime.streams.set(res, { sessionToken, revoke });
   res.writeHead(200, {
     "Content-Type": "text/event-stream; charset=utf-8",
     "Cache-Control": "no-cache, no-transform",
@@ -805,7 +839,7 @@ function handleLogStream(
   });
   send(": connected\n\n");
   const writeLine = (line: LogLine): void => {
-    send(`id: ${line.id}\ndata: ${JSON.stringify(line)}\n\n`);
+    send(`id: ${deps.capture.generation}:${line.id}\ndata: ${JSON.stringify(line)}\n\n`);
   };
   for (const line of deps.capture.snapshot(sinceId)) writeLine(line);
   if (closed) return;
@@ -908,7 +942,7 @@ function createRuntime(config: Config, auth: Auth, useTls: boolean): AdminRuntim
   return {
     auth,
     useTls,
-    trustedProxies: config.adminTrustedProxies,
+    trustedProxies: config.adminBehindProxy ? config.adminTrustedProxies : [],
     behindProxy: config.adminBehindProxy,
     publicOrigin: config.adminPublicOrigin,
     limiters: {
@@ -923,6 +957,7 @@ function createRuntime(config: Config, auth: Auth, useTls: boolean): AdminRuntim
     },
     activeProbes: 0,
     activeSseTotal: 0,
+    streams: new Map(),
     activeSseBySession: new Map<string, number>(),
   };
 }
@@ -976,6 +1011,9 @@ async function handleRequest(
   const ip = resolveClientIp(req, runtime.trustedProxies);
   const secure = requestIsSecure(req, runtime);
   setSecurityHeaders(res, secure);
+  if (runtime.behindProxy && !secure && req.url?.startsWith("/api/")) {
+    return sendError(res, 403, "ожидается запрос через HTTPS-прокси");
+  }
   const method = req.method ?? "GET";
   let url: URL;
   try {
@@ -995,7 +1033,7 @@ async function handleRequest(
     if (!enforceLimit(runtime.limiters.api, ip, res)) return;
   }
 
-  if (method === "POST" && !checkCsrf(req, runtime.publicOrigin)) {
+  if (method === "POST" && !checkCsrf(req, runtime.publicOrigin, secure)) {
     return sendError(res, 403, "CSRF-проверка не пройдена");
   }
 
@@ -1014,6 +1052,9 @@ async function handleRequest(
 
   if (method === "POST" && path === "/api/logout") {
     runtime.auth.logout(req);
+    for (const stream of runtime.streams.values()) {
+      if (stream.sessionToken === sessionToken) stream.revoke();
+    }
     console.log(`[admin] выход ip=${ip}`);
     return sendJson(res, 200, { ok: true }, { "Set-Cookie": runtime.auth.clearCookieHeader(secure) });
   }
@@ -1029,9 +1070,11 @@ async function handleRequest(
   if (method === "GET" && path === "/api/avatar/preview") return handleAvatarPreview(deps, res);
 
   if (method === "GET" && path === "/api/logs") {
-    const sinceRaw = Number.parseInt(url.searchParams.get("since") ?? "0", 10);
-    const sinceId = Number.isFinite(sinceRaw) && sinceRaw > 0 ? sinceRaw : 0;
-    return sendJson(res, 200, { lines: deps.capture.snapshot(sinceId), nextId: deps.capture.nextLineId });
+    const sinceRaw = Number(url.searchParams.get("since"));
+    const sinceId = Number.isSafeInteger(sinceRaw) && sinceRaw > 0 ? sinceRaw : 0;
+    const lines = deps.capture.snapshot(sinceId);
+    return sendJson(res, 200, { lines, nextId: deps.capture.nextLineId,
+      lastId: lines.at(-1)?.id ?? sinceId, generation: deps.capture.generation });
   }
   if (method === "GET" && path === "/api/logs/stream") {
     return handleLogStream(deps, url, req, res, runtime, sessionToken);
@@ -1081,7 +1124,7 @@ export async function startAdminServer(deps: AdminDeps): Promise<AdminServer> {
     throw new Error("[admin] Для HTTPS нужно задать и ADMIN_TLS_CERT, и ADMIN_TLS_KEY");
   }
   const useTls = adminTlsCert !== undefined && adminTlsKey !== undefined;
-  if (!useTls && !isLoopback(config.adminBind) && !config.adminAllowInsecure) {
+  if (!useTls && !isLoopback(config.adminBind) && !config.adminAllowInsecure && !config.adminBehindProxy) {
     throw new Error(
       `[admin] Отказ запуска: панель слушает ${config.adminBind} без HTTPS. ` +
         "Настройте reverse-proxy с TLS и ADMIN_BEHIND_PROXY=1 либо задайте ADMIN_TLS_CERT/ADMIN_TLS_KEY; " +
@@ -1091,8 +1134,8 @@ export async function startAdminServer(deps: AdminDeps): Promise<AdminServer> {
   if (config.adminBehindProxy && config.adminTrustedProxies.length === 0) {
     throw new Error("[admin] ADMIN_BEHIND_PROXY=1 требует ADMIN_TRUSTED_PROXIES (IP/CIDR прокси)");
   }
-  if (config.adminBehindProxy && !useTls && !config.adminAllowInsecure && isLoopback(config.adminBind)) {
-    // loopback bind behind a local proxy is safe without ADMIN_ALLOW_INSECURE
+  if (config.adminBehindProxy && !config.adminPublicOrigin?.startsWith("https://")) {
+    throw new Error("Для прокси требуется ADMIN_PUBLIC_ORIGIN с HTTPS");
   }
   const auth = new Auth(config.adminUser, config.adminPassword, useTls);
   const runtime = createRuntime(config, auth, useTls);
@@ -1130,9 +1173,7 @@ export async function startAdminServer(deps: AdminDeps): Promise<AdminServer> {
       `[admin] ВНИМАНИЕ: панель слушает ${config.adminBind} без HTTPS (ADMIN_ALLOW_INSECURE=1) — используйте только за reverse-proxy`,
     );
   }
-  if (config.adminBehindProxy && config.adminPublicOrigin === undefined) {
-    console.warn("[admin] ADMIN_BEHIND_PROXY=1 без ADMIN_PUBLIC_ORIGIN: проверка Origin опирается на заголовок Host");
-  }
+
   return {
     server,
     port,
@@ -1140,6 +1181,7 @@ export async function startAdminServer(deps: AdminDeps): Promise<AdminServer> {
     url,
     close: () =>
       new Promise<void>((resolve) => {
+        for (const stream of runtime.streams.values()) stream.revoke();
         server.close(() => resolve());
         server.closeAllConnections();
       }),

@@ -93,6 +93,7 @@ export class AvatarManager {
 
   request(trackId: string | null): Promise<void> {
     return new Promise((resolve) => {
+      if (this.wanted !== trackId) this.revision++;
       this.wanted = trackId;
       this.hasWanted = true;
       this.waiters.push(resolve);
@@ -166,14 +167,17 @@ export class AvatarManager {
       return this.applyDefault(client, reason);
     }
 
+    const revision = this.revision;
     const mode = getVinylMode();
     let result;
     try {
       result = await applyTrackAvatar(client, target, {
         vinylPreviewUrl: this.options.vinylPreviewUrl,
         vinylMode: mode,
+        isCurrent: () => this.revision === revision && this.wanted === target,
       });
     } catch (error) {
+      if (revision !== this.revision) return { appliedKey: undefined, warning: null };
       const message = errorMessage(error);
       this.lastError = message;
       console.warn(
@@ -182,6 +186,7 @@ export class AvatarManager {
       return this.applyDefault(client, `ошибка превью ${target}`);
     }
 
+    if (this.revision !== revision || this.wanted !== target) return { appliedKey: undefined, warning: null };
     if (result === null) {
       this.lastError = `превью ${target} не найдено`;
       console.warn(`[avatar] Превью для ${target} не найдено — ставлю стандартную`);

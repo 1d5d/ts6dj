@@ -16,7 +16,16 @@ export class SearchSessions {
 
   constructor(private readonly ttlMs = SESSION_TTL_MS) {}
 
+  clear(): void {
+    this.sessions.clear();
+  }
+
   save(uid: string, results: readonly TrackInfo[]): void {
+    for (const [key, session] of this.sessions) {
+      if (session.expiresAt <= Date.now()) this.sessions.delete(key);
+    }
+    this.sessions.delete(uid);
+    if (this.sessions.size >= 512) this.sessions.delete(this.sessions.keys().next().value!);
     this.sessions.set(uid, { results, expiresAt: Date.now() + this.ttlMs });
   }
 

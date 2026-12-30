@@ -1,7 +1,7 @@
 /** Все строки, которыми бот отвечает в чате. */
 
 export const ru = {
-  help: (prefix: string) =>
+  help: (prefix: string, maxVolume = 150) =>
     [
       "🎵 Команды бота:",
       `${prefix}play <ссылка | запрос> — включить трек или плейлист YouTube`,
@@ -10,12 +10,12 @@ export const ru = {
       `${prefix}search <запрос> — найти треки, выбор: ${prefix}play <номер>`,
       `${prefix}pause / ${prefix}resume — пауза / продолжить`,
       `${prefix}skip — следующий трек`,
-      `${prefix}queue — показать очередь`,
+      `${prefix}queue [страница] — показать очередь`,
       `${prefix}remove <номер> — убрать трек из очереди`,
       `${prefix}clear — очистить очередь`,
       `${prefix}np — что играет сейчас`,
       `${prefix}radio — радио: бот играет рекомендации после конца очереди (on/off)`,
-      `${prefix}volume <0-150> — громкость`,
+      `${prefix}volume <0-${maxVolume}> — громкость`,
       `${prefix}stop — остановить и очистить очередь`,
     ].join("\n"),
 
@@ -90,6 +90,7 @@ export const ru = {
     nothingPlaying: () => "Сейчас ничего не играет.",
     noTrackAtPosition: (index: number, size: number) =>
       `В очереди нет позиции ${index} (в очереди треков: ${size}).`,
+    busy: () => "Слишком много запросов, повторите чуть позже.",
     queueFull: () => "Очередь переполнена, попробуйте позже.",
     emptyQuery: (prefix: string, cmd: string) => `Укажите, что искать: ${prefix}${cmd} <запрос>`,
     usageVolume: (prefix: string, max: number) => `Укажите громкость числом от 0 до ${max}: ${prefix}volume 80`,

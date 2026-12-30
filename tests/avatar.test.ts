@@ -192,7 +192,7 @@ describe("аватар из превью трека", () => {
     const hqThumb = jpeg(7);
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (input: string | URL | Request) => {
+      vi.fn(async (input: string | URL | Request, _options?: RequestInit) => {
         const url = String(input);
         calls.push(url);
         if (url.endsWith("/mqdefault.jpg")) return new Response("no", { status: 404 });
@@ -234,7 +234,7 @@ describe("аватар из превью трека", () => {
 
   it("рендерит пластинку через vinyl-preview в режиме stretch", async () => {
     const thumb = jpeg(10);
-    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+    const fetchMock = vi.fn(async (input: string | URL | Request, _options?: RequestInit) => {
       const url = String(input);
       if (url.startsWith("https://i.ytimg.com/")) return imageResponse(thumb);
       return imageResponse(pngBytes, 200, "image/png");
@@ -268,7 +268,7 @@ describe("аватар из превью трека", () => {
   it("откатывается на обычное превью при ошибке vinyl-preview и сообщает причину", async () => {
     const thumb = jpeg(4);
     let vinylResponse: () => Response = () => new Response("busy", { status: 503 });
-    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+    const fetchMock = vi.fn(async (input: string | URL | Request, _options?: RequestInit) => {
       const url = String(input);
       if (url.startsWith("https://i.ytimg.com/")) return imageResponse(thumb);
       return vinylResponse();
@@ -304,7 +304,7 @@ describe("аватар из превью трека", () => {
 
   it("передаёт в vinyl-preview выбранный режим", async () => {
     const thumb = jpeg(11);
-    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+    const fetchMock = vi.fn(async (input: string | URL | Request, _options?: RequestInit) => {
       const url = String(input);
       if (url.startsWith("https://i.ytimg.com/")) return imageResponse(thumb);
       return imageResponse(pngBytes, 200, "image/png");
@@ -386,7 +386,7 @@ describe("аватар из превью трека", () => {
     const thumb = jpeg(12);
     const large = noisyPng(320, 8, 12345);
     expect(large.byteLength).toBeGreaterThan(AVATAR_MAX_BYTES);
-    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+    const fetchMock = vi.fn(async (input: string | URL | Request, _options?: RequestInit) => {
       const url = String(input);
       if (url.startsWith("https://i.ytimg.com/")) return imageResponse(thumb);
       return imageResponse(large, 200, "image/png");

@@ -50,7 +50,7 @@ Join the bot's channel and type `!help`.
 
 ```bash
 sudo apt install -y ffmpeg python3-pip nodejs npm
-sudo pip install --break-system-packages -U yt-dlp   # or: pipx install yt-dlp
+sudo python3 -m pip install --break-system-packages -U yt-dlp
 npm ci && npm run build
 cp .env.example .env && nano .env
 npm start
@@ -261,8 +261,8 @@ Access and security:
 - The recommended public setup is the bundled Caddy service (`caddy` profile,
   `Caddyfile`, automatic Let's Encrypt TLS). Set `ADMIN_DOMAIN=admin.example.com`,
   `ADMIN_BEHIND_PROXY=1`, `ADMIN_PUBLIC_ORIGIN=https://admin.example.com`,
-  `ADMIN_TRUSTED_PROXIES=172.30.0.0/24` and run
-  `docker compose --profile caddy up -d`. Caddy publishes only 80/443 (override
+  `ADMIN_TRUSTED_PROXIES=172.30.0.254` and run
+  `docker compose -f docker-compose.yml -f compose.caddy.yml --profile caddy up -d`. Caddy publishes only 80/443 (override
   with `CADDY_HTTP_PORT`/`CADDY_HTTPS_PORT` if busy) and proxies to `ts6dj:8080`
   over the internal network; `ts6dj` stays bound to localhost and Docker networks.
   HSTS, CSP, Permissions-Policy and COOP/CORP headers are sent automatically.
@@ -294,3 +294,9 @@ corresponding source code (section 13 of the AGPL).
 
 This project is not affiliated with TeamSpeak Systems GmbH. You are responsible
 for your right to play the content and for complying with YouTube's terms.
+
+## Permissions and limits
+
+`CHAT_ACCESS=friends` allows all commands. In `public` mode only clients in the bot's channel may issue commands. DJs in `DJ_UIDS` control playback and next/now. Moderators in `MODERATOR_UIDS` also manage the queue and stop playback. Separate UIDs with commas. Use `!queue 2` for page two. The global failure budget applies before password verification, including valid passwords, until a slot opens in the one-minute window.
+
+For Docker HTTP on localhost set `ADMIN_ALLOW_INSECURE=1` and `ADMIN_PUBLISH=127.0.0.1:8080`. For Caddy set `ADMIN_ALLOW_INSECURE=0`, `ADMIN_BEHIND_PROXY=1`, an HTTPS `ADMIN_PUBLIC_ORIGIN` and run `docker compose -f docker-compose.yml -f compose.caddy.yml --profile caddy up -d`. For direct TLS supply both certificate and key paths and keep `ADMIN_BEHIND_PROXY=0`.

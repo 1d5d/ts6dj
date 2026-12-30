@@ -70,6 +70,22 @@ export class Auth {
   private readonly sessions = new Map<string, number>();
   private readonly failures = new Map<string, FailureState>();
   private readonly globalFailures: number[] = [];
+  private readonly listeners = new Map<string, Set<() => void>>();
+
+  onRevoke(token: string, callback: () => void): () => void {
+    const group = this.listeners.get(token) ?? new Set();
+    group.add(callback);
+    this.listeners.set(token, group);
+    return () => {
+      group.delete(callback);
+      if (!group.size) this.listeners.delete(token);
+    };
+  }
+
+  private revoke(token: string): void {
+    this.sessions.delete(token);
+    for (const close of this.listeners.get(token) ?? []) close();
+  }
   private lastPrune = 0;
 
   constructor(
@@ -80,7 +96,7 @@ export class Auth {
 
   login(login: string, password: string, ipRaw: string, now = Date.now()): LoginResult {
     const ip = normalizeIp(ipRaw);
-    const locked = this.locked(ip, now);
+    const locked = this.globalLimit(now) ?? this.locked(ip, now);
     if (locked !== null) return locked;
     const userOk = safeEqual(login, this.user);
     const passwordOk = safeEqual(password, this.password);
@@ -95,7 +111,7 @@ export class Auth {
     while (this.sessions.size >= MAX_SESSIONS) {
       const oldest = this.sessions.keys().next().value;
       if (oldest === undefined) break;
-      this.sessions.delete(oldest);
+      this.revoke(oldest);
     }
     this.sessions.set(token, now + SESSION_TTL_MS);
     return { ok: true, token, maxAgeSec: Math.floor(SESSION_TTL_MS / 1000) };
@@ -104,7 +120,7 @@ export class Auth {
   /** Проверка пароля для чувствительных действий (например, перезапуска). */
   verifyPassword(password: string, ipRaw: string, now = Date.now()): PasswordCheckResult {
     const ip = normalizeIp(ipRaw);
-    const locked = this.locked(ip, now);
+    const locked = this.globalLimit(now) ?? this.locked(ip, now);
     if (locked !== null) return locked;
     if (!safeEqual(password, this.password)) {
       const failure = this.recordFailure(ip, now);
@@ -123,16 +139,20 @@ export class Auth {
     const expiresAt = this.sessions.get(token);
     if (expiresAt === undefined) return null;
     if (expiresAt <= now) {
-      this.sessions.delete(token);
+      this.revoke(token);
       return null;
     }
     this.prune(now);
     return token;
   }
 
+  remainingMs(token: string): number {
+    return Math.max(0, (this.sessions.get(token) ?? 0) - Date.now());
+  }
+
   logout(req: IncomingMessage): void {
     const token = parseCookies(req.headers.cookie)[SESSION_COOKIE];
-    if (token !== undefined) this.sessions.delete(token);
+    if (token !== undefined) this.revoke(token);
   }
 
   cookieHeader(token: string, maxAgeSec: number, secureOverride?: boolean): string {
@@ -187,6 +207,7 @@ export class Auth {
     this.failures.delete(ip);
     this.failures.set(ip, { count, blockedUntil, updatedAt: now });
     this.enforceFailureCap();
+    this.globalFailures.push(now);
     if (blockedUntil > 0) {
       return {
         ok: false,
@@ -195,16 +216,14 @@ export class Auth {
         retryAfterSec: Math.ceil(BLOCK_MS / 1000),
       };
     }
-    // Глобальный предохранитель от распределённого перебора: не блокирует
-    // верный пароль, но ограничивает число неудачных попыток в минуту.
-    while (
-      this.globalFailures.length > 0 &&
-      (this.globalFailures[0] ?? 0) + GLOBAL_FAILURE_WINDOW_MS <= now
-    ) {
+    return null;
+  }
+
+  private globalLimit(now: number): Extract<LoginResult, { ok: false }> | null {
+    while (this.globalFailures.length && this.globalFailures[0]! + GLOBAL_FAILURE_WINDOW_MS <= now) {
       this.globalFailures.shift();
     }
-    this.globalFailures.push(now);
-    if (this.globalFailures.length > GLOBAL_MAX_FAILURES) {
+    if (this.globalFailures.length >= GLOBAL_MAX_FAILURES) {
       const oldest = this.globalFailures[0] ?? now;
       return {
         ok: false,
@@ -238,7 +257,7 @@ export class Auth {
     if (now - this.lastPrune < 30_000) return;
     this.lastPrune = now;
     for (const [token, expiresAt] of this.sessions) {
-      if (expiresAt <= now) this.sessions.delete(token);
+      if (expiresAt <= now) this.revoke(token);
     }
     for (const [ip, state] of this.failures) {
       const expired =

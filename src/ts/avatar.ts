@@ -39,6 +39,7 @@ export interface AvatarOptions {
   readonly vinylPreviewUrl?: string | undefined;
   /** Режим наложения пластинки (по умолчанию stretch). */
   readonly vinylMode?: VinylMode | undefined;
+  readonly isCurrent?: () => boolean;
 }
 
 export interface AvatarApplyResult {
@@ -373,11 +374,18 @@ async function fetchThumbnail(id: string): Promise<Uint8Array | null> {
     const timer = setTimeout(() => controller.abort(), THUMB_TIMEOUT_MS);
     try {
       const response = await fetch(`https://i.ytimg.com/vi/${id}/${file}`, {
+        redirect: "error",
         signal: controller.signal,
       });
-      if (!response.ok) continue;
+      if (!response.ok) {
+        await response.body?.cancel();
+        continue;
+      }
       const contentType = (response.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
-      if (!AVATAR_THUMB_TYPES.has(contentType)) continue;
+      if (!AVATAR_THUMB_TYPES.has(contentType)) {
+        await response.body?.cancel();
+        continue;
+      }
       const data = await readResponseLimited(response, AVATAR_MAX_BYTES);
       if (data === null) continue;
       if (imageContentType(data) === null) {
@@ -411,17 +419,20 @@ async function renderVinyl(
   try {
     const response = await fetch(url, {
       method: "POST",
+      redirect: "error",
       headers: { "Content-Type": imageContentType(thumbnail) ?? "image/jpeg" },
       body: thumbnail,
       signal: controller.signal,
     });
     if (!response.ok) {
+      await response.body?.cancel();
       const error = `vinyl-preview ответил ${response.status}`;
       console.warn(`[avatar] ${error}, использую обычное превью`);
       return { data: null, error };
     }
     const contentType = (response.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
     if (contentType !== "image/png") {
+      await response.body?.cancel();
       const error = `vinyl-preview вернул не PNG (${contentType || "без типа"})`;
       console.warn(`[avatar] ${error}, использую обычное превью`);
       return { data: null, error };
@@ -498,13 +509,14 @@ export async function applyTrackAvatar(
 
   let data = thumbnail;
   let source: AvatarSource = "thumbnail";
-  let contentType: AvatarContentType = "image/jpeg";
+  let contentType = imageContentType(thumbnail);
+  if (!contentType) return null;
   let vinylError: string | undefined;
   const vinylUrl = options.vinylPreviewUrl;
   if (vinylUrl !== undefined && vinylUrl.length > 0) {
     const mode = options.vinylMode ?? DEFAULT_VINYL_MODE;
     const rendered = await renderVinyl(vinylUrl, thumbnail, mode);
-    if (rendered.data !== null) {
+    if (rendered.data !== null && imageContentType(rendered.data) === "image/png") {
       data = rendered.data;
       source = "vinyl";
       contentType = "image/png";
@@ -513,6 +525,7 @@ export async function applyTrackAvatar(
     }
   }
 
+  if (options.isCurrent && !options.isCurrent()) return null;
   const { transport, md5 } = await uploadAvatarBytes(client, data);
   return {
     transport,

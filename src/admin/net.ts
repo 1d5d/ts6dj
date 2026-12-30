@@ -87,7 +87,9 @@ export function ipMatchesCidr(ip: string, cidr: string): boolean {
   const bits = network.family === 4 ? 32 : 128;
   let prefix = bits;
   if (slash !== -1) {
-    const parsed = Number.parseInt(trimmed.slice(slash + 1), 10);
+    if (!/^\d+$/.test(trimmed.slice(slash + 1))) return false;
+    if (!/^\d+$/.test(trimmed.slice(slash + 1))) return false;
+    const parsed = Number(trimmed.slice(slash + 1));
     if (!Number.isInteger(parsed) || parsed < 0 || parsed > bits) return false;
     prefix = parsed;
   }
@@ -140,5 +142,5 @@ export function isHttpsRequest(
   const header = req.headers["x-forwarded-proto"];
   const value = Array.isArray(header) ? header[0] : header;
   if (value === undefined) return false;
-  return value.split(",")[0]?.trim().toLowerCase() === "https";
+  return value.trim().toLowerCase() === "https";
 }

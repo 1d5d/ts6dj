@@ -2,6 +2,7 @@ import type { TrackInfo } from "../audio/ytdlp.js";
 
 /** Трек в очереди. */
 export interface QueuedTrack {
+  readonly radio?: boolean;
   readonly track: TrackInfo;
   /** Кто попросил: ник в момент добавления. */
   readonly requestedBy: string;
@@ -15,11 +16,25 @@ export interface QueuedTrack {
  */
 export class Queue {
   private items: QueuedTrack[] = [];
+  revision = 0;
 
   constructor(private readonly maxSize: number) {}
 
   get length(): number {
     return this.items.length;
+  }
+
+  get remaining(): number {
+    return this.maxSize - this.items.length;
+  }
+
+  insertBatch(items: QueuedTrack[], front: boolean): number {
+    const accepted = items.slice(0, this.remaining);
+    const radio = this.items.findIndex((entry) => entry.radio);
+    const index = front ? 0 : radio < 0 ? this.length : radio;
+    this.revision++;
+    this.items.splice(index, 0, ...accepted);
+    return accepted.length;
   }
 
   get isFull(): boolean {
@@ -31,6 +46,15 @@ export class Queue {
    */
   add(item: QueuedTrack): number | null {
     if (this.isFull) return null;
+    if (!item.radio) {
+      const index = this.items.findIndex((entry) => entry.radio);
+      if (index >= 0) {
+        this.revision++;
+        this.items.splice(index, 0, item);
+        return index + 1;
+      }
+    }
+    this.revision++;
     this.items.push(item);
     return this.items.length;
   }
@@ -41,12 +65,14 @@ export class Queue {
    */
   addFront(item: QueuedTrack): number | null {
     if (this.isFull) return null;
+    this.revision++;
     this.items.unshift(item);
     return 1;
   }
 
   /** Забирает следующий трек или null. */
   takeNext(): QueuedTrack | null {
+    this.revision++;
     return this.items.shift() ?? null;
   }
 
@@ -54,6 +80,7 @@ export class Queue {
   removeAt(position: number): QueuedTrack | null {
     const index = position - 1;
     if (index < 0 || index >= this.items.length) return null;
+    this.revision++;
     const [removed] = this.items.splice(index, 1);
     return removed ?? null;
   }
@@ -67,6 +94,7 @@ export class Queue {
     if (fromIndex === toIndex) return true;
     const [item] = this.items.splice(fromIndex, 1);
     if (item === undefined) return false;
+    this.revision++;
     this.items.splice(toIndex, 0, item);
     return true;
   }
@@ -74,6 +102,7 @@ export class Queue {
   /** Очищает очередь, возвращает число убранных треков. */
   clear(): number {
     const count = this.items.length;
+    this.revision++;
     this.items = [];
     return count;
   }

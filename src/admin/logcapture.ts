@@ -33,7 +33,13 @@ const REPEAT_LIMIT = 5;
  * Перехватывает console.* и складывает строки в кольцевой буфер (для панели),
  * опционально дублирует в файл с ротацией. Оригинальный вывод в stdout/stderr сохраняется.
  */
+function sanitize(text: string): string {
+  return text.replace(/https?:\/\/[^\s]+/gi, "[URL]")
+    .replace(/((?:authorization|password|cookie|token|secret|signature)\s*[:=]\s*)[^\r\n]+/gi, "$1[скрыто]");
+}
+
 export class LogCapture {
+  readonly generation = crypto.randomUUID();
   private readonly maxLines: number;
   private readonly file: string | undefined;
   private readonly maxBytes: number;
@@ -73,8 +79,9 @@ export class LogCapture {
       const original = target[method].bind(console);
       this.original.set(method, original);
       target[method] = (...args: unknown[]) => {
-        original(...args);
-        this.record(level, args);
+        const message = sanitize(format(...args));
+        original(message);
+        this.record(level, [message]);
       };
     }
   }
@@ -89,7 +96,7 @@ export class LogCapture {
 
   /** Добавляет строку в буфер (публичный — для тестов и прямых вызовов). */
   record(level: LogLine["level"], args: readonly unknown[]): void {
-    let text = format(...args);
+    let text = sanitize(format(...args));
     if (text.length > MAX_TEXT_LENGTH) text = `${text.slice(0, MAX_TEXT_LENGTH)}…`;
     const now = Date.now();
     const key = `${level}\0${text}`;

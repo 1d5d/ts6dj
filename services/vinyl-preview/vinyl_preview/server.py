@@ -25,7 +25,7 @@ from .render import (
 
 API_PATH = "/api/vinyl"
 HEALTH_PATH = "/healthz"
-RENDER_WAIT_TIMEOUT = 30.0
+RENDER_WAIT_TIMEOUT = 2.0
 
 
 def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
@@ -45,20 +45,20 @@ def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
 class ServerConfig:
     host: str = "127.0.0.1"
     port: int = 8000
-    max_upload_bytes: int = 25 * 1024 * 1024
+    max_upload_bytes: int = 2 * 1024 * 1024
     max_pixels: int = 16_000_000
-    max_concurrency: int = 2
-    max_connections: int = 16
+    max_concurrency: int = 1
+    max_connections: int = 6
 
     @classmethod
     def from_env(cls) -> "ServerConfig":
         return cls(
             host=os.environ.get("HOST", "127.0.0.1"),
             port=_env_int("PORT", 8000, 1, 65535),
-            max_upload_bytes=_env_int("VINYL_MAX_UPLOAD_MB", 25, 1, 512) * 1024 * 1024,
+            max_upload_bytes=_env_int("VINYL_MAX_UPLOAD_MB", 2, 1, 4) * 1024 * 1024,
             max_pixels=_env_int("VINYL_MAX_PIXELS", 16_000_000, 1_000_000, 100_000_000),
-            max_concurrency=_env_int("VINYL_MAX_CONCURRENCY", 2, 1, 64),
-            max_connections=_env_int("VINYL_MAX_CONNECTIONS", 16, 1, 256),
+            max_concurrency=_env_int("VINYL_MAX_CONCURRENCY", 1, 1, 1),
+            max_connections=_env_int("VINYL_MAX_CONNECTIONS", 6, 1, 16),
         )
 
 
@@ -91,7 +91,7 @@ class VinylHTTPServer(ThreadingHTTPServer):
     def process_request(self, request: Any, client_address: Any) -> None:
         if not self._connections.acquire(blocking=False):
             # Перегрузка: не создаём поток и сразу закрываем соединение.
-            self.shutdown_request(request)
+            super().shutdown_request(request)
             return
         try:
             super().process_request(request, client_address)
@@ -99,9 +99,9 @@ class VinylHTTPServer(ThreadingHTTPServer):
             self._connections.release()
             raise
 
-    def shutdown_request(self, request: Any) -> None:
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
         try:
-            super().shutdown_request(request)
+            super().process_request_thread(request, client_address)
         finally:
             self._connections.release()
 
@@ -379,8 +379,8 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--max-pixels должен быть в диапазоне 1 000 000..500 000 000")
         overrides["max_pixels"] = args.max_pixels
     if args.max_concurrency is not None:
-        if not 1 <= args.max_concurrency <= 64:
-            parser.error("--max-concurrency должен быть в диапазоне 1..64")
+        if args.max_concurrency != 1:
+            parser.error("--max-concurrency должен быть равен 1")
         overrides["max_concurrency"] = args.max_concurrency
     config = replace(config, **overrides)
 

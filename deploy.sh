@@ -28,23 +28,16 @@ if [ -z "${HOST}" ]; then
   exit 1
 fi
 
-RSYNC_EXCLUDES=(
-  --exclude .git
-  --exclude node_modules
-  --exclude dist
-  --exclude data
-  --exclude cookies.txt
-  --exclude .env
-  --exclude .remote-host
-  --exclude plans
-  --exclude certs
-  --exclude '.env.bak.*'
-)
+[[ "$REMOTE_DIR" =~ ^/[a-zA-Z0-9_./-]+$ && "$REMOTE_DIR" != *..* && "$REMOTE_DIR" != / ]] || exit 2
+[[ "$CONTAINER" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || exit 2
+[[ "$HOST" != -* ]] || exit 2
 
 remote() { ssh -o BatchMode=yes "$HOST" "$@"; }
 
 sync_code() {
-  rsync -az --delete "${RSYNC_EXCLUDES[@]}" ./ "$HOST:$REMOTE_DIR/"
+  git ls-files --cached --others --exclude-standard -z -- src services vendor assets Dockerfile Caddyfile package.json package-lock.json tsconfig.json tsconfig.tests.json docker-compose.yml compose.caddy.yml ytdlp_worker.py .dockerignore .env.example |
+    rsync -az --from0 --files-from=- --exclude='.env' --include='.env.example' --exclude='.env.*' --exclude='cookies.txt' --exclude='*.log*' --exclude='*.pem' --exclude='certs/' --exclude='data/' ./ "$HOST:$REMOTE_DIR/"
+
 }
 
 # Копирует локальный .env на сервер. Старый удалённый .env сохраняется рядом
@@ -56,8 +49,16 @@ sync_env() {
     exit 1
   fi
   echo "==> Обновление .env на сервере (с резервной копией)"
-  remote "cd $REMOTE_DIR && if [ -f .env ]; then cp -p .env .env.bak.\$(date +%Y%m%d-%H%M%S); fi && ls -1t .env.bak.* 2>/dev/null | tail -n +6 | xargs -r rm -f --"
+  remote "cd $REMOTE_DIR && if [ -f .env ]; then umask 077 && chmod 600 .env && cp .env .env.bak.\$(date +%Y%m%d-%H%M%S); fi && ls -1t .env.bak.* 2>/dev/null | tail -n +6 | xargs -r rm -f --"
+  chmod 600 -- "$ENV_FILE"
   rsync -az --no-owner --no-group --chmod=F600 "${ENV_FILE}" "$HOST:$REMOTE_DIR/.env"
+}
+
+verify_stack() {
+  remote "cd $REMOTE_DIR && docker compose up -d --no-build --wait --wait-timeout 120 && test \"\$(docker compose ps -q ts6dj)\" = \"\$(docker inspect --format '{{.Id}}' $CONTAINER)\" && test \"\$(docker inspect --format '{{.State.Health.Status}}' $CONTAINER)\" = healthy" || {
+    remote "cd $REMOTE_DIR && docker compose ps -a && docker logs $CONTAINER --tail 20" >&2
+    return 1
+  }
 }
 
 case "${1:-deploy}" in
@@ -81,39 +82,36 @@ case "${1:-deploy}" in
     fi
     echo "==> Сборка образа и запуск"
     remote "cd $REMOTE_DIR && bash -o pipefail -c 'docker compose up -d --build 2>&1 | tail -20'"
-    echo "==> Статус через 8 секунд"
-    sleep 8
-    remote "status=\$(docker ps --filter name=$CONTAINER --format '{{.Status}}'); echo \"\$status\"; docker logs $CONTAINER --since 1m 2>&1 | tail -8; echo \"\$status\" | grep -q '^Up'"
+    verify_stack
     ;;
   env)
     sync_env
     echo "==> Применение конфигурации"
-    remote "cd $REMOTE_DIR && docker compose up -d 2>&1 | tail -5"
-    echo "==> Статус через 4 секунды"
-    sleep 4
-    remote "docker ps --filter name=$CONTAINER --format '{{.Status}}' && docker logs $CONTAINER --since 1m 2>&1 | tail -8"
+    remote "cd $REMOTE_DIR && docker compose up -d"
+    verify_stack
     ;;
   logs)
     remote "docker logs -f $CONTAINER"
     ;;
   restart)
-    remote "cd $REMOTE_DIR && docker compose restart && docker logs $CONTAINER --since 1m 2>&1 | tail -5"
+    remote "cd $REMOTE_DIR && docker compose restart"
+    verify_stack
     ;;
   status)
-    remote "docker ps --filter name=$CONTAINER --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}'; echo '--- лог (последние 15 строк) ---'; docker logs $CONTAINER --tail 15 2>&1"
+    remote "docker inspect --format '{{.Name}} {{.State.Status}} {{.State.Health.Status}}' $CONTAINER && docker logs $CONTAINER --tail 15 2>&1"
     ;;
   sh)
     ssh -t "$HOST" "cd $REMOTE_DIR && docker exec -it $CONTAINER sh"
     ;;
   check)
     URL="${2:-https://www.youtube.com/watch?v=A2VpR8HahKc}"
-    remote "docker exec -w /app $CONTAINER node --input-type=module -e \"
-      const { resolveStream, searchTracks } = await import('/app/dist/audio/ytdlp.js');
-      const s = await resolveStream('${URL}');
-      console.log('resolveStream OK:', s.title, '| live:', s.isLive);
-      const found = await searchTracks('test music', 1);
-      console.log('searchTracks OK:', found[0]?.title);
-      process.exit(0);
+    printf '%s' "$URL" | remote "docker exec -i -w /app $CONTAINER node --input-type=module -e \"
+      import {readFileSync} from 'node:fs';
+      const { resolveStream, shutdownWorkers } = await import('/app/dist/audio/ytdlp.js');
+      try {
+        const stream = await resolveStream(readFileSync(0,'utf8'));
+        console.log('resolveStream OK:', stream.title);
+      } finally { await shutdownWorkers(); }
     \""
     ;;
   cmd)

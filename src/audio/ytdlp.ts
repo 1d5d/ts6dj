@@ -1,5 +1,5 @@
-import { mkdir, open, readdir, rename, rm, stat, utimes } from "node:fs/promises";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdir, open, readdir, rename, rm, lstat as stat, statfs, utimes } from "node:fs/promises";
+import { mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
@@ -348,6 +348,7 @@ interface WorkerReply {
 
 interface PendingJob {
   readonly args: readonly string[];
+  readonly deadline: number;
   readonly timeoutMs: number;
   readonly resolve: (result: SpawnResult) => void;
   readonly reject: (error: Error) => void;
@@ -366,7 +367,7 @@ interface WorkerSlot {
 // которые вызывают yt_dlp.main() in-process. 3 воркера: до 2 фоновых
 // предзагрузок из контроллера + свободный слот для интерактивного запроса.
 const WORKER_SCRIPT = resolve(dirname(fileURLToPath(import.meta.url)), "../../ytdlp_worker.py");
-const WORKER_POOL_SIZE = Math.max(1, Number.parseInt(process.env.YTDLP_WORKERS ?? "3", 10) || 3);
+const WORKER_POOL_SIZE = Math.min(8, Math.max(1, Number(process.env.YTDLP_WORKERS ?? 3) || 3));
 const WORKER_QUEUE_MAX = Math.max(
   1,
   Math.min(256, Number.parseInt(process.env.YTDLP_MAX_QUEUE ?? "32", 10) || 32),
@@ -401,10 +402,12 @@ function killWorker(slot: WorkerSlot): void {
   slot.buffer = "";
   slot.stderrTail = "";
   if (child === null) return;
-  child.stdout.removeAllListeners();
-  child.stderr.removeAllListeners();
-  child.stdin.removeAllListeners();
-  child.removeAllListeners();
+  child.stdout.removeAllListeners("data");
+  child.stderr.removeAllListeners("data");
+  child.stdin.removeAllListeners("error");
+  child.removeAllListeners("error");
+  child.on("error", () => undefined);
+  child.stdin.on("error", () => undefined);
   try {
     child.stdin.destroy();
   } catch {
@@ -426,6 +429,7 @@ function ensureWorker(slot: WorkerSlot): void {
   if (slot.child !== null) return;
   slot.buffer = "";
   slot.stderrTail = "";
+  const cookieDir = mkdtempSync("/tmp/ts6dj-worker-");
   let child: ChildProcessWithoutNullStreams;
   try {
     child = spawn("python3", [WORKER_SCRIPT], {
@@ -433,11 +437,16 @@ function ensureWorker(slot: WorkerSlot): void {
       // Своя группа процессов: при таймауте/остановке убиваем и дочерний
       // ffmpeg yt-dlp, чтобы он не осиротел и не продолжал качать .part.
       detached: true,
-      env: { ...process.env },
+      env: {
+        PATH: process.env.PATH, HOME: process.env.HOME, LANG: "C.UTF-8",
+        PYTHONDONTWRITEBYTECODE: "1", TS6DJ_COOKIE_DIR: cookieDir,
+      },
     });
   } catch (error) {
+    rmSync(cookieDir, { recursive: true, force: true });
     throw new YtdlpError("network", `Не удалось запустить yt-dlp: ${String(error)}`);
   }
+  child.once("close", () => rmSync(cookieDir, { recursive: true, force: true }));
   slot.child = child;
   child.stdout.setEncoding("utf8");
   child.stderr.setEncoding("utf8");
@@ -460,6 +469,17 @@ function ensureWorker(slot: WorkerSlot): void {
   child.stdout.on("data", (chunk: string) => {
     if (slot.child !== child) return;
     slot.buffer += chunk;
+    if (slot.buffer.length > 8 * 1024 * 1024) {
+      const job = slot.current;
+      slot.current = null;
+      if (job) {
+        clearJob(job);
+        job.reject(new YtdlpError("unknown", "слишком большой ответ yt-dlp"));
+      }
+      killWorker(slot);
+      dispatchQueue();
+      return;
+    }
     let settled = false;
     let failed = false;
     let newline = slot.buffer.indexOf("\n");
@@ -541,6 +561,7 @@ function startJob(slot: WorkerSlot, job: PendingJob): void {
     dispatchQueue();
     return;
   }
+  clearJob(job);
   slot.current = job;
   slot.buffer = "";
   job.timer = setTimeout(() => {
@@ -550,7 +571,7 @@ function startJob(slot: WorkerSlot, job: PendingJob): void {
     job.reject(new YtdlpError("network", `yt-dlp не ответил за ${job.timeoutMs} мс`));
     killWorker(slot);
     dispatchQueue();
-  }, job.timeoutMs);
+  }, Math.max(1, job.deadline - Date.now()));
   try {
     child.stdin.write(`${JSON.stringify({ args: job.args })}\n`);
   } catch (error) {
@@ -634,10 +655,30 @@ function runYtdlp(
       reject(new YtdlpError("network", "сервер занят: очередь запросов yt-dlp переполнена"));
       return;
     }
-    const job: PendingJob = { args: fullArgs, timeoutMs, resolve, reject, timer: null };
+    const job: PendingJob = { args: fullArgs, timeoutMs, deadline: Date.now() + timeoutMs, resolve, reject, timer: null };
+    job.timer = setTimeout(() => {
+      const index = workerQueue.indexOf(job);
+      if (index >= 0) {
+        workerQueue.splice(index, 1);
+        reject(new YtdlpError("network", "таймаут очереди yt-dlp"));
+      }
+    }, timeoutMs);
     workerQueue.push(job);
     dispatchQueue();
   });
+}
+
+export async function shutdownWorkers(): Promise<void> {
+  workersShuttingDown = true;
+  await Promise.all(workerSlots.map(async (slot) => {
+    const child = slot.child;
+    if (!child) return;
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => killWorker(slot), 700);
+      child.once("close", () => { clearTimeout(timer); resolve(); });
+      child.stdin.end('{"cmd":"quit"}\n');
+    });
+  }));
 }
 
 process.once("exit", () => {
@@ -687,7 +728,7 @@ export function parseExtraction(json: Record<string, unknown>): ExtractionResult
 
   let sawLive = false;
   for (const entry of entries) {
-    if (entry["is_live"] === true) {
+    if (entry["is_live"] === true || entry["live_status"] === "is_live") {
       sawLive = true;
       continue;
     }
@@ -698,7 +739,7 @@ export function parseExtraction(json: Record<string, unknown>): ExtractionResult
     if (protocol.length > 0 && !/^https?$/i.test(protocol)) continue;
 
     const id = typeof entry["id"] === "string" && entry["id"].length > 0 ? entry["id"] : undefined;
-    if (id === undefined) continue;
+    if (id === undefined || !YOUTUBE_ID_RE.test(id)) continue;
     const rawTitle = typeof entry["title"] === "string" && entry["title"].length > 0 ? entry["title"] : id;
     const title = rawTitle.trim().slice(0, 300) || id;
     const durationSec =
@@ -711,12 +752,7 @@ export function parseExtraction(json: Record<string, unknown>): ExtractionResult
       typeof entry["available_at"] === "number" && Number.isFinite(entry["available_at"])
         ? entry["available_at"] * 1000
         : null;
-    const filesize =
-      typeof entry["filesize"] === "number"
-        ? entry["filesize"]
-        : typeof entry["filesize_approx"] === "number"
-          ? entry["filesize_approx"]
-          : null;
+    const filesize = typeof entry["filesize"] === "number" ? entry["filesize"] : null;
     const formatId = typeof entry["format_id"] === "string" ? entry["format_id"] : null;
     const ext = typeof entry["ext"] === "string" && entry["ext"].length > 0 ? entry["ext"] : "bin";
     const rawWebpage = typeof entry["webpage_url"] === "string" ? entry["webpage_url"] : undefined;
@@ -754,6 +790,7 @@ export function parseExtraction(json: Record<string, unknown>): ExtractionResult
 }
 
 function toTrackInfo(entry: Record<string, unknown>): TrackInfo | null {
+  if (entry["is_live"] === true || entry["live_status"] === "is_live") return null;
   const rawId = typeof entry["id"] === "string" ? entry["id"].trim() : undefined;
   const rawTitle = typeof entry["title"] === "string" ? entry["title"].trim() : undefined;
   if (rawId === undefined || rawTitle === undefined || rawTitle.length === 0) return null;
@@ -817,7 +854,12 @@ export function normalizeYtdlpSource(source: string): string {
   if (!isYouTubeUrl(trimmed)) {
     throw new YtdlpError("unknown", "разрешены только ссылки YouTube и поисковые запросы");
   }
-  return trimmed;
+  const parsed = new URL(trimmed);
+  const playlist = parsed.searchParams.get("list");
+  if (playlist && /^[\w-]+$/.test(playlist) && isPlaylistUrl(trimmed)) {
+    return `https://www.youtube.com/playlist?list=${playlist}`;
+  }
+  return `https://www.youtube.com/watch?v=${extractVideoId(trimmed)}`;
 }
 
 /** Поиск треков на YouTube: `ytsearchN:query`. */
@@ -862,7 +904,8 @@ export async function resolvePlaylist(url: string, limit: number, timeoutMs = 60
   if (!isYouTubeUrl(normalized)) {
     throw new YtdlpError("unknown", "разрешены только ссылки YouTube");
   }
-  const { code, stdout, stderr } = await runYtdlp([normalized], timeoutMs);
+  if (!Number.isSafeInteger(limit) || limit < 1) return [];
+  const { code, stdout, stderr } = await runYtdlp(["--playlist-end", String(limit), normalized], timeoutMs);
   if (code !== 0) throw new YtdlpError(classifyYtdlpError(stderr), stderr.trim());
   return parseEntryList(parseJson(stdout)).slice(0, Math.max(0, Math.floor(limit)));
 }
@@ -945,13 +988,14 @@ function isRejectedStatus(status: number): boolean {
 }
 
 async function probeStream(stream: ExtractedStream): Promise<ProbeResult> {
+  validateMediaUrl(stream.url);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
   try {
     const response = await fetch(stream.url, {
       method: "GET",
       headers: { ...stream.httpHeaders, Range: `bytes=0-${PROBE_RANGE_BYTES - 1}` },
-      redirect: "follow",
+      redirect: "error",
       signal: controller.signal,
     });
     await response.body?.cancel().catch(() => undefined);
@@ -1026,24 +1070,44 @@ class StreamHttpError extends YtdlpError {
 const DOWNLOAD_CHUNK_BYTES = 8 * 1024 * 1024;
 const DOWNLOAD_REQUEST_TIMEOUT_MS = 20_000;
 
-function parseContentRangeTotal(value: string | null): number | null {
-  if (value === null) return null;
-  const match = /^bytes\s+\d+-\d+\/(\d+|\*)$/i.exec(value.trim());
-  const raw = match?.[1];
-  if (raw === undefined || raw === "*") return null;
-  const total = Number.parseInt(raw, 10);
-  return Number.isFinite(total) && total > 0 ? total : null;
+const activeFiles = new Map<string, Promise<string>>();
+const MAX_TRACK_BYTES = 128 * 1024 * 1024;
+
+export function expectedChunk(status: number, header: string | null, offset: number, end: number, total: number | null) {
+  if (status === 200 && offset === 0) return { total, length: total };
+  const match = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(header ?? "");
+  if (status !== 206 || !match) throw new YtdlpError("network", "некорректный Content-Range");
+  const size = Number(match[3]);
+  const last = Number(match[2]);
+  if (!Number.isSafeInteger(size) || Number(match[1]) !== offset || last < offset ||
+      last >= size || last > end || (total !== null && total !== size)) {
+    throw new YtdlpError("network", "несогласованный диапазон потока");
+  }
+  return { total: size, length: last - offset + 1 };
+}
+
+function validateMediaUrl(value: string): void {
+  const url = new URL(value);
+  if (url.protocol !== "https:" || url.port || url.username || url.password ||
+      !url.hostname.endsWith(".googlevideo.com")) throw new YtdlpError("unknown", "недопустимый адрес потока");
 }
 
 async function downloadStream(stream: ExtractedStream, cacheDir: string, timeoutMs: number): Promise<string> {
+  validateMediaUrl(stream.url);
   const safeId = stream.id.replace(/[^A-Za-z0-9_-]/g, "_");
-  const safeExt = stream.ext.replace(/[^A-Za-z0-9]/g, "") || "bin";
+  const safeExt = isTrackFile(`x.${stream.ext}`) ? stream.ext : "bin";
   const finalPath = join(cacheDir, `${safeId}.${safeExt}`);
-  const partPath = `${finalPath}.${process.pid}.${Date.now()}.part`;
+  const partPath = `${finalPath}.${process.pid}.${crypto.randomUUID()}.part`;
   const deadline = Date.now() + timeoutMs;
   let handle: Awaited<ReturnType<typeof open>> | null = null;
   try {
-    handle = await open(partPath, "w");
+    if (stream.filesize !== null && (!Number.isSafeInteger(stream.filesize) || stream.filesize <= 0 ||
+        stream.filesize > MAX_TRACK_BYTES)) throw new YtdlpError("unknown", "недопустимый размер трека");
+    const disk = await statfs(cacheDir);
+    if (disk.bavail * disk.bsize < (stream.filesize ?? MAX_TRACK_BYTES) + 16 * 1024 * 1024) {
+      throw new YtdlpError("network", "недостаточно места для загрузки");
+    }
+    handle = await open(partPath, "wx", 0o600);
     let offset = 0;
     let total: number | null = stream.filesize;
 
@@ -1062,7 +1126,7 @@ async function downloadStream(stream: ExtractedStream, cacheDir: string, timeout
         const response = await fetch(stream.url, {
           method: "GET",
           headers: { ...stream.httpHeaders, Range: `bytes=${offset}-${chunkEnd}` },
-          redirect: "follow",
+          redirect: "error",
           signal: controller.signal,
         });
         if (!response.ok) {
@@ -1071,28 +1135,34 @@ async function downloadStream(stream: ExtractedStream, cacheDir: string, timeout
         }
         if (response.body === null) throw new YtdlpError("network", "пустой ответ потока");
 
-        const rangeTotal = parseContentRangeTotal(response.headers.get("content-range"));
-        if (rangeTotal !== null) total = rangeTotal;
-        if (response.status === 200) {
-          if (offset > 0) throw new YtdlpError("network", "сервер проигнорировал Range при докачке");
-          const length = Number.parseInt(response.headers.get("content-length") ?? "", 10);
-          if (Number.isFinite(length)) total = length;
-        }
-
-        let received = 0;
-        for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
-          const buffer = Buffer.from(chunk);
-          await handle.write(buffer);
-          received += buffer.length;
-        }
-        if (received === 0) throw new YtdlpError("network", "поток не вернул данные");
-        offset += received;
-
-        if (response.status === 200) {
-          total = offset;
-        } else if (total === null) {
-          if (received < DOWNLOAD_CHUNK_BYTES) total = offset;
-          else if (response.headers.get("content-length") === null) total = offset;
+        try {
+          const range = expectedChunk(response.status, response.headers.get("content-range"), offset, chunkEnd, total);
+          const length = response.headers.get("content-length");
+          const expected = range.length ?? (length === null ? null : Number(length));
+          if ((range.total ?? 0) > MAX_TRACK_BYTES || (expected ?? 0) > MAX_TRACK_BYTES ||
+              (length !== null && Number(length) !== expected)) {
+            throw new YtdlpError("network", "недопустимая длина ответа");
+          }
+          let received = 0;
+          for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+            received += chunk.length;
+            if (offset + received > MAX_TRACK_BYTES || (expected !== null && received > expected)) {
+              throw new YtdlpError("network", "превышен размер трека");
+            }
+            let written = 0;
+            while (written < chunk.length) {
+              const { bytesWritten } = await handle.write(chunk.subarray(written));
+              if (!bytesWritten) throw new Error("ошибка записи файла");
+              written += bytesWritten;
+            }
+          }
+          if (!received || (expected !== null && received !== expected)) {
+            throw new YtdlpError("network", "неполный ответ потока");
+          }
+          offset += received;
+          total = range.total ?? offset;
+        } finally {
+          await response.body.cancel().catch(() => undefined);
         }
       } finally {
         clearTimeout(timer);
@@ -1105,7 +1175,7 @@ async function downloadStream(stream: ExtractedStream, cacheDir: string, timeout
     return finalPath;
   } catch (error) {
     if (handle !== null) await handle.close().catch(() => undefined);
-    await rm(partPath, { force: true }).catch(() => undefined);
+    if (handle !== null || (error as NodeJS.ErrnoException).code !== "EEXIST") await rm(partPath, { force: true }).catch(() => undefined);
     if (error instanceof YtdlpError) throw error;
     if (error instanceof Error && error.name === "AbortError") {
       throw new YtdlpError("network", `скачивание не уложилось в ${timeoutMs} мс`);
@@ -1171,19 +1241,25 @@ export function extractVideoId(url: string): string | undefined {
 }
 
 /** Каталог кэша скачанных треков с вытеснением по суммарному размеру (LRU по mtime). */
+function isTrackFile(name: string): boolean {
+  return /^[a-zA-Z0-9_-]+\.(webm|m4a|mp4|ogg|opus|aac|mp3|wav|flac|bin)$/.test(name);
+}
+
 export class TrackCache {
   constructor(
     private readonly dir: string,
     private readonly limitBytes: number,
+    private readonly active: () => string | null = () => null,
   ) {}
 
   /** Путь к файлу трека по id, если он уже в кэше. */
   async get(id: string): Promise<string | null> {
     try {
       const files = await readdir(this.dir);
-      const name = files.find((f) => f.startsWith(`${id}.`) && !f.endsWith(".part"));
+      const name = files.find((f) => f.startsWith(`${id}.`) && isTrackFile(f));
       if (name === undefined) return null;
       const path = join(this.dir, name);
+      if (!(await stat(path)).isFile()) return null;
       await utimes(path, new Date(), new Date()); // touch — обновить mtime для LRU
       return path;
     } catch {
@@ -1197,7 +1273,10 @@ export class TrackCache {
    */
   async ensure(id: string, download: () => Promise<string>): Promise<string> {
     const existing = await this.get(id);
-    if (existing !== null) return existing;
+    if (existing !== null) {
+      await this.evict(existing);
+      return existing;
+    }
     const path = await download();
     await this.evict(path);
     return path;
@@ -1207,7 +1286,7 @@ export class TrackCache {
   async evict(keepPath?: string): Promise<void> {
     let entries: string[] = [];
     try {
-      entries = (await readdir(this.dir)).filter((f) => !f.endsWith(".part"));
+      entries = (await readdir(this.dir)).filter(isTrackFile);
     } catch {
       return;
     }
@@ -1215,7 +1294,7 @@ export class TrackCache {
       entries.map(async (name) => {
         const path = join(this.dir, name);
         const st = await stat(path).catch(() => null);
-        return st === null ? null : { path, size: st.size, mtimeMs: st.mtimeMs };
+        return st === null || !st.isFile() ? null : { path, size: st.size, mtimeMs: st.mtimeMs };
       }),
     );
     const files = stats.filter((s): s is { path: string; size: number; mtimeMs: number } => s !== null);
@@ -1224,9 +1303,13 @@ export class TrackCache {
     const oldest = [...files].sort((a, b) => a.mtimeMs - b.mtimeMs);
     for (const file of oldest) {
       if (total <= this.limitBytes) break;
-      if (file.path === keepPath) continue;
-      await rm(file.path, { force: true }).catch(() => undefined);
-      total -= file.size;
+      if (file.path === keepPath || file.path === this.active()) continue;
+      try {
+        await rm(file.path, { force: true });
+        total -= file.size;
+      } catch (error) {
+        console.warn("[cache] Ошибка вытеснения:", (error as NodeJS.ErrnoException).code);
+      }
     }
   }
 
@@ -1234,7 +1317,7 @@ export class TrackCache {
   async stats(): Promise<{ files: number; bytes: number; maxBytes: number }> {
     let names: string[] = [];
     try {
-      names = (await readdir(this.dir)).filter((name) => !name.endsWith(".part"));
+      names = (await readdir(this.dir)).filter(isTrackFile);
     } catch {
       return { files: 0, bytes: 0, maxBytes: this.limitBytes };
     }
@@ -1260,11 +1343,11 @@ export class TrackCache {
     let removed = 0;
     let freedBytes = 0;
     for (const name of names) {
-      if (name.endsWith(".part")) continue;
+      if (!isTrackFile(name)) continue;
       const path = join(this.dir, name);
       if (keep !== null && resolve(path) === keep) continue;
       const st = await stat(path).catch(() => null);
-      if (st === null || !st.isFile()) continue;
+      if (st === null || !st.isFile() || path === this.active()) continue;
       try {
         await rm(path, { force: true });
         removed++;
@@ -1349,7 +1432,7 @@ function makeDownloadRelease(): () => void {
   };
 }
 
-async function acquireDownloadSlot(): Promise<() => void> {
+async function acquireDownloadSlot(timeoutMs: number): Promise<() => void> {
   if (activeDownloads < DOWNLOAD_MAX_CONCURRENT && downloadWaiters.length === 0) {
     activeDownloads++;
     return makeDownloadRelease();
@@ -1357,16 +1440,27 @@ async function acquireDownloadSlot(): Promise<() => void> {
   if (downloadWaiters.length >= DOWNLOAD_MAX_WAITERS) {
     throw new YtdlpError("network", "сервер занят: слишком много одновременных загрузок");
   }
-  return new Promise<() => void>((resolve) => {
-    downloadWaiters.push(resolve);
+  return new Promise<() => void>((resolve, reject) => {
+    const ready = (release: () => void): void => {
+      clearTimeout(timer);
+      resolve(release);
+    };
+    const timer = setTimeout(() => {
+      const index = downloadWaiters.indexOf(ready);
+      if (index >= 0) downloadWaiters.splice(index, 1);
+      reject(new YtdlpError("network", "истекло время ожидания загрузки"));
+    }, timeoutMs);
+    downloadWaiters.push(ready);
   });
 }
 
 async function downloadFromPool(source: string, cacheDir: string, timeoutMs: number): Promise<TrackWithMeta> {
   const normalized = normalizeYtdlpSource(source);
-  const release = await acquireDownloadSlot();
+  const deadline = Date.now() + timeoutMs;
+  const release = await acquireDownloadSlot(timeoutMs);
   try {
-    return await downloadFromPoolInner(normalized, cacheDir, timeoutMs);
+    if (Date.now() >= deadline) throw new YtdlpError("network", "таймаут очереди загрузки");
+    return await downloadFromPoolInner(normalized, cacheDir, deadline - Date.now());
   } finally {
     release();
   }
@@ -1398,6 +1492,8 @@ async function downloadFromPoolInner(source: string, cacheDir: string, timeoutMs
       // Если это был поиск, дальше пробуем тот же найденный ролик, а не ищем заново.
       currentSource = stream.webpageUrl;
 
+      const cached = await new TrackCache(cacheDir, Number.MAX_SAFE_INTEGER).get(stream.id);
+      if (cached) return { path: cached, id: stream.id, title: stream.title, durationSec: stream.durationSec };
       const probe = await waitForStream(stream, deadline);
       if (!probe.ok) {
         if (probe.rejected) breaker.recordFailure(candidate.id, Date.now());
@@ -1408,7 +1504,14 @@ async function downloadFromPoolInner(source: string, cacheDir: string, timeoutMs
         continue;
       }
 
-      const path = await downloadStream(stream, cacheDir, Math.max(1, deadline - Date.now()));
+      const key = join(cacheDir, stream.id);
+      let active = activeFiles.get(key);
+      if (!active) {
+        active = downloadStream(stream, cacheDir, Math.max(1, deadline - Date.now()))
+          .finally(() => activeFiles.delete(key));
+        activeFiles.set(key, active);
+      }
+      const path = await active;
       breaker.recordSuccess(candidate.id);
       console.log(
         `[ytdlp] ${candidate.id}: ${stream.id} (${stream.formatId ?? "?"}) за ${Date.now() - started} мс`,
@@ -1443,7 +1546,14 @@ export function isPlaylistUrl(url: string): boolean {
 
 export function isYouTubeUrl(url: string): boolean {
   try {
-    const host = new URL(url).hostname;
+    const parsed = new URL(url);
+    if (!["https:", "http:"].includes(parsed.protocol) || parsed.username || parsed.password || parsed.port) return false;
+    const host = parsed.hostname;
+    const id = extractVideoId(url);
+    const validVideo = id !== undefined && /^[A-Za-z0-9_-]+$/.test(id) &&
+      (host.endsWith("youtu.be") ? /^\/[\w-]+\/?$/.test(parsed.pathname) :
+        /^\/(watch|shorts\/[\w-]+|live\/[\w-]+|embed\/[\w-]+)\/?$/.test(parsed.pathname));
+    if (!validVideo && !(parsed.pathname === "/playlist" && /^[\w-]+$/.test(parsed.searchParams.get("list") ?? ""))) return false;
     return (
       host === "youtube.com" ||
       host === "www.youtube.com" ||

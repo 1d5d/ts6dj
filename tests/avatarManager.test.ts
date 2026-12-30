@@ -103,6 +103,7 @@ describe("AvatarManager", () => {
     expect(mocks.applyTrackAvatar).toHaveBeenCalledTimes(1);
     expect(mocks.applyTrackAvatar).toHaveBeenCalledWith(client, "abc", {
       vinylPreviewUrl: "http://vinyl-preview:8000",
+      isCurrent: expect.any(Function),
       vinylMode: "stretch",
     });
     expect(manager.getPreview()).toMatchObject({
@@ -182,6 +183,7 @@ describe("AvatarManager", () => {
     expect(mocks.setVinylMode).toHaveBeenCalledWith("ring");
     expect(mocks.applyTrackAvatar).toHaveBeenLastCalledWith(client, "cur", {
       vinylPreviewUrl: "http://vinyl-preview:8000",
+      isCurrent: expect.any(Function),
       vinylMode: "ring",
     });
     expect(result).toEqual({

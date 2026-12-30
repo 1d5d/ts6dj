@@ -9,3 +9,11 @@ AGENTS.md
 plans/
 __pycache__/
 *.pyc
+
+.env.*
+!.env.example
+certs/
+*.pem
+*.key
+*.log.*
+cookies*.txt
